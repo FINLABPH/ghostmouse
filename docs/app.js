@@ -170,12 +170,14 @@ class OneEuro {
 
 /* ------------------------------------------------------------ hand cursor */
 const cursorEl = $("hcursor");
-const MARGIN = 0.18, PINCH_ON = 0.28, PINCH_OFF = 0.40, CLICK_FREEZE = 0.18;
+const PINCH_ON = 0.28, PINCH_OFF = 0.40, CLICK_FREEZE = 0.18;
+// Joystick scrolling: hold the peace sign above/below where you started it.
+const SCROLL_DEADZONE = 0.035, SCROLL_MAX_PX = 1400; // px per second at full tilt
 const hc = {
   x: innerWidth / 2, y: innerHeight / 2, fx: new OneEuro(), fy: new OneEuro(),
-  offx: 0, offy: 0, resume: false,
+  prevH: null, lastT: null,
   leftDown: false, leftSince: 0, pressEl: null, dragging: false,
-  rightPinched: false, scrollPrev: null, hoverEl: null, state: "no hand",
+  rightPinched: false, rightCount: 0, scrollRef: null, hoverEl: null, state: "no hand",
 };
 
 const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -202,7 +204,7 @@ function scrollNow(target, dy) {
 function releaseAll() {
   if (hc.dragging) dragEnd();
   if (hc.pressEl) hc.pressEl.classList.remove("pressed");
-  Object.assign(hc, { leftDown: false, pressEl: null, dragging: false, rightPinched: false, scrollPrev: null });
+  Object.assign(hc, { leftDown: false, pressEl: null, dragging: false, rightPinched: false, rightCount: 0, scrollRef: null, prevH: null });
   hc.fx.reset(); hc.fy.reset();
 }
 
@@ -221,29 +223,36 @@ function updateHand(lm, now) {
   const ext = (tip, pip) => d(lm[tip], lm[0]) > d(lm[pip], lm[0]) * 1.1;
   const idx = ext(8, 6), mid = ext(12, 10), ring = ext(16, 14), pinky = ext(20, 18);
   const ax = (lm[5].x + lm[9].x) / 2, ay = (lm[5].y + lm[9].y) / 2;
+  const dt = hc.lastT === null ? 1 / 30 : Math.min(Math.max(now - hc.lastT, 1e-3), 0.2);
+  hc.lastT = now;
 
-  // Fist: clutch
-  if (!(idx || mid || ring || pinky) && pinchL > PINCH_OFF) {
+  // Fist: clutch. In a fist the thumb often rests near the curled index tip, so it only
+  // counts as a pinch if the index tip reaches out past its knuckle.
+  const curled = !(idx || mid || ring || pinky);
+  const reaching = d(lm[8], lm[0]) > d(lm[5], lm[0]);
+  if (curled && (hc.leftDown ? pinchL > PINCH_OFF : !(pinchL <= PINCH_OFF && reaching))) {
     releaseAll();
-    hc.resume = true;
     return "clutch";
   }
 
-  // Peace sign: scroll
+  // Peace sign: scroll like a joystick. Where you make the sign is neutral; hold your hand
+  // a little above it to keep scrolling up, below to scroll down. Further = faster.
   if (idx && mid && !ring && !pinky && !hc.leftDown && pinchL > PINCH_OFF) {
-    if (hc.scrollPrev !== null) {
-      const dy = (ay - hc.scrollPrev) * innerHeight * 2.5;
-      if (dy) scrollNow(scrollTarget(elementAt(hc.x, hc.y)), dy);
+    if (hc.scrollRef === null) hc.scrollRef = ay;
+    const off = hc.scrollRef - ay;
+    const mag = Math.max(Math.abs(off) - SCROLL_DEADZONE, 0);
+    if (mag > 0) {
+      const dy = -Math.sign(off) * SCROLL_MAX_PX * Math.min(mag / 0.15, 1) ** 1.5 * dt;
+      scrollNow(scrollTarget(elementAt(hc.x, hc.y)), dy);
     }
-    hc.scrollPrev = ay;
-    hc.fx.reset(); hc.fy.reset();
-    hc.resume = true;
+    hc.rightPinched = false; hc.rightCount = 0;
+    hc.prevH = null;
     return "scroll";
   }
-  hc.scrollPrev = null;
+  hc.scrollRef = null;
 
-  // Left pinch: press / drag / click
-  if (!hc.leftDown && pinchL < PINCH_ON) {
+  // Left pinch: press / drag / click (only if the thumb is nearer the index than the middle)
+  if (!hc.leftDown && !hc.rightPinched && pinchL < PINCH_ON && pinchL < pinchR) {
     hc.leftDown = true;
     hc.leftSince = now;
     const el = elementAt(hc.x, hc.y);
@@ -266,29 +275,38 @@ function updateHand(lm, now) {
     Object.assign(hc, { leftDown: false, pressEl: null, dragging: false });
   }
 
-  // Right pinch
+  // Right pinch: thumb clearly nearer the middle tip than the index, for 2 frames, so
+  // closing a left pinch (the thumb passes the middle finger) doesn't right-click.
   if (!hc.leftDown) {
-    if (!hc.rightPinched && pinchR < PINCH_ON) {
-      hc.rightPinched = true;
-      const el = elementAt(hc.x, hc.y);
-      const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, view: window, button: 2, buttons: 2, clientX: hc.x, clientY: hc.y });
-      if (el && el.dispatchEvent(ev)) toast("Right click");
-    } else if (hc.rightPinched && pinchR > PINCH_OFF) {
-      hc.rightPinched = false;
+    if (!hc.rightPinched) {
+      if (pinchR < PINCH_ON && pinchR < 0.8 * pinchL) {
+        if (++hc.rightCount >= 2) {
+          hc.rightPinched = true;
+          const el = elementAt(hc.x, hc.y);
+          const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, view: window, button: 2, buttons: 2, clientX: hc.x, clientY: hc.y });
+          if (el && el.dispatchEvent(ev)) toast("Right click");
+        }
+      } else hc.rightCount = 0;
+    } else if (pinchR > PINCH_OFF) {
+      hc.rightPinched = false; hc.rightCount = 0;
     }
   }
 
-  // Move
-  const m = MARGIN;
-  let sx = Math.min(Math.max((ax - m) / (1 - 2 * m), 0), 1) * (innerWidth - 1);
-  let sy = Math.min(Math.max((ay - m) / (1 - 2 * m), 0), 1) * (innerHeight - 1);
-  if (hc.resume) { hc.offx = hc.x - sx; hc.offy = hc.y - sy; hc.resume = false; }
-  sx = Math.min(Math.max(sx + hc.offx, 0), innerWidth - 1);
-  sy = Math.min(Math.max(sy + hc.offy, 0), innerHeight - 1);
-  sx = hc.fx.filter(sx, now);
-  sy = hc.fy.filter(sy, now);
+  // Move like a trackpad: the cursor follows how much the hand moves, with acceleration.
+  // Slow, small movements are precise; a quick flick crosses the screen.
+  const hx = hc.fx.filter(ax * innerWidth, now), hy = hc.fy.filter(ay * innerHeight, now);
   const frozen = hc.leftDown && !hc.dragging && now - hc.leftSince < CLICK_FREEZE;
-  if (!frozen && !hc.rightPinched) { hc.x = sx; hc.y = sy; }
+  if (hc.prevH) {
+    const dx = hx - hc.prevH[0], dy = hy - hc.prevH[1];
+    if (!frozen && !hc.rightPinched && hc.rightCount === 0) {
+      const v = Math.hypot(dx / innerWidth, dy / innerHeight) / dt;
+      const t = Math.min(Math.max((v - 0.15) / 1.2, 0), 1);
+      const gain = 1 + 4 * t * t * (3 - 2 * t);
+      hc.x = Math.min(Math.max(hc.x + dx * gain, 0), innerWidth - 1);
+      hc.y = Math.min(Math.max(hc.y + dy * gain, 0), innerHeight - 1);
+    }
+  }
+  hc.prevH = [hx, hy];
   if (hc.dragging) dragMove(hc.x, hc.y);
   setHover(elementAt(hc.x, hc.y));
 
@@ -464,9 +482,11 @@ function drawHand(lm) {
   const vw = video.videoWidth || 4, vh = video.videoHeight || 3;
   const s = Math.max(w / vw, h / vh), dw = vw * s, dh = vh * s, ox = (w - dw) / 2, oy = (h - dh) / 2;
   const X = (x) => ox + x * dw, Y = (y) => oy + y * dh;
-  ctx.lineWidth = devicePixelRatio;
-  ctx.strokeStyle = "rgba(255,255,255,.25)";
-  ctx.strokeRect(X(MARGIN), Y(MARGIN), (1 - 2 * MARGIN) * dw, (1 - 2 * MARGIN) * dh);
+  if (hc.scrollRef !== null && lm) {
+    // Scroll joystick: neutral band. Above it scrolls up, below scrolls down.
+    ctx.fillStyle = "rgba(124,108,255,.25)";
+    ctx.fillRect(0, Y(hc.scrollRef - SCROLL_DEADZONE), w, Y(hc.scrollRef + SCROLL_DEADZONE) - Y(hc.scrollRef - SCROLL_DEADZONE));
+  }
   if (!lm) return;
   ctx.lineWidth = 3 * devicePixelRatio;
   ctx.strokeStyle = "#36d6b5";
