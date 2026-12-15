@@ -113,6 +113,8 @@ class GestureMouse:
         self.left_since = 0.0
         self.right_pinched = False
         self.scroll_ref = None
+        self.offx = self.offy = 0.0  # shift added by the fist "clutch"
+        self.resume = False          # re-anchor the cursor on the next move
         self.state = "no hand"
 
     def release_all(self):
@@ -157,6 +159,7 @@ class GestureMouse:
             self.fx.reset()
             self.fy.reset()
             self.scroll_ref = None
+            self.resume = True
             self.state = "clutch (fist)"
             return
 
@@ -171,6 +174,7 @@ class GestureMouse:
                 self.scroll_ref -= steps / self.scroll_speed
             self.fx.reset()
             self.fy.reset()
+            self.resume = True
             self.state = "scroll"
             return
         self.scroll_ref = None
@@ -194,6 +198,12 @@ class GestureMouse:
 
         # --- cursor movement
         sx, sy = self._to_screen(ax, ay)
+        if self.resume:  # continue from where the cursor stopped instead of jumping
+            cx, cy = self.mouse.position
+            self.offx, self.offy = cx - sx, cy - sy
+            self.resume = False
+        sx = min(max(sx + self.offx, 0), self.sw - 1)
+        sy = min(max(sy + self.offy, 0), self.sh - 1)
         sx, sy = self.fx(sx, now), self.fy(sy, now)
         frozen = self.left_down and now - self.left_since < self.CLICK_FREEZE
         if not frozen and not self.right_pinched:

@@ -2,6 +2,8 @@
 
 Control your mouse with your right hand using your webcam.
 
+**Website and downloads:** https://finlabph.github.io/ghostmouse/
+
 ## Download (no Python needed)
 Get the file for your computer from the **Releases** page (right side of the repo page):
 
