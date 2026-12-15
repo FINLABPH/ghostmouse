@@ -26,16 +26,19 @@ Python 3.9–3.13 and a webcam.
 The hand model (~8 MB) downloads automatically on first run.
 
 ## Using it
-On Windows and Linux, Ghost Mouse runs in the background with an icon near the clock.
-Right-click the icon to:
-- **Pause** hand control (the camera turns off while paused)
-- **Show camera**, to see what it sees
-- Set **Cursor speed** and **Scroll speed** (Slow / Normal / Fast, remembered)
-- Turn on **Start when computer starts**
-- **Quit**
+Open Ghost Mouse and its window appears:
+- **Camera view** with your hand drawn on it, and what it's doing right now
+- **Pause / Resume** (the camera turns off while paused)
+- **Which hand?** Right hand or Left hand
+- **Cursor speed** and **Scroll speed** sliders
+- **Start when computer starts**
+- A gesture guide
+
+Your choices are remembered. Closing the window keeps Ghost Mouse running in the tray (Windows/Linux):
+click the tray icon to open the window again, or right-click it for quick settings and **Quit**.
+On macOS, closing the window quits.
 
 **Ctrl+Alt+H** pauses and resumes from anywhere.
-On macOS it runs with a camera window: **p** pauses, **q** quits.
 
 ## Gestures (right hand, palm toward the camera)
 | Gesture | Action |
@@ -52,12 +55,13 @@ Keep your hand low and relaxed: it doesn't need to point at the screen.
     --camera 1           use another webcam
     --speed 1.5          faster cursor (also in the tray menu)
     --scroll-speed 2     faster scrolling (also in the tray menu)
-    --hand Left          track the left hand instead
-    --window             use a camera window instead of the tray icon
+    --hand Left          track the left hand (also in the app window)
+    --minimized          start hidden in the tray
+    --window             simple mode: camera window only, no app window
     --absolute           old mode: hand position maps straight to the screen
     --autostart on|off   start at login, then exit
 
 ## OS notes
 - **macOS**: allow Camera and Accessibility for your terminal (System Settings → Privacy & Security).
 - **Linux**: works on X11. On Wayland, mouse control may be blocked; log in with an X11 session.
-- If it tracks the wrong hand, run with `--hand Left`.
+- If it follows the wrong hand, switch "Which hand?" in the app window.

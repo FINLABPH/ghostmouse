@@ -482,7 +482,7 @@ class GestureMouse:
 CONNECTIONS = [(c.start, c.end) for c in vision.HandLandmarksConnections.HAND_CONNECTIONS]
 
 
-def draw(frame, lm, state, paused, margin, fps, scroll_ref=None, deadzone=0.0):
+def draw(frame, lm, state, paused, margin, fps, scroll_ref=None, deadzone=0.0, label=True):
     h, w = frame.shape[:2]
     if margin is not None:  # absolute mode: the box that maps to the whole screen
         cv2.rectangle(frame, (int(margin * w), int(margin * h)),
@@ -500,8 +500,10 @@ def draw(frame, lm, state, paused, margin, fps, scroll_ref=None, deadzone=0.0):
             cv2.line(frame, pts[a], pts[b], (0, 200, 0), 2)
         for p in pts:
             cv2.circle(frame, p, 3, (0, 0, 255), -1)
-    label = "PAUSED (p)" if paused else state
-    cv2.putText(frame, label, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+    if not label:  # the app window shows status and fps itself
+        return
+    text = "PAUSED (p)" if paused else state
+    cv2.putText(frame, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
                 (0, 165, 255) if paused else (255, 255, 255), 2)
     cv2.putText(frame, f"{fps:.0f} fps", (w - 90, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
 
@@ -557,7 +559,7 @@ def autostart_enabled():
 
 
 def set_autostart(on):
-    cmd = _launch_command()
+    cmd = _launch_command() + ["--minimized"]  # at login: start quietly in the tray
     if sys.platform == "win32":
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
@@ -602,6 +604,13 @@ def load_settings():
         return {}
 
 
+def setting_number(value, table, default=1.0):
+    """Settings may hold a preset name ("Fast") or a number from the slider."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return table.get(value, default)
+
+
 def save_settings(**changes):
     import json
     data = load_settings()
@@ -617,11 +626,15 @@ def save_settings(**changes):
 class AppState:
     """Shared between the tracking thread, the tray menu and the global hotkey."""
 
-    def __init__(self, show_preview):
+    def __init__(self, show_preview, hand="Right"):
         self.paused = False
-        self.show_preview = show_preview
+        self.show_preview = show_preview  # OpenCV camera window (--window mode only)
+        self.publish = False   # the app window wants camera pictures
+        self.frame = None      # latest annotated camera picture (RGB) for the app window
+        self.fps = 0.0
+        self.hand = hand       # "Right" or "Left"
         self.quit = False
-        self.on_change = lambda: None  # set by the tray to refresh its icon/menu
+        self.on_change = lambda: None  # set by the UI/tray to refresh their display
 
     def toggle_pause(self):
         self.paused = not self.paused
@@ -688,6 +701,7 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
                 if cap is not None:
                     cap.release()
                     cap = None
+                state.frame = None
                 if not tray_mode and state.show_preview:
                     # Window mode: keep a window up so "p" can resume and "q" can quit.
                     blank = np.zeros((480, 640, 3), np.uint8)
@@ -743,7 +757,7 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
 
             lm = None
             for i, handed in enumerate(result.handedness):
-                if handed[0].category_name == args.hand:
+                if handed[0].category_name == state.hand:
                     lm = result.hand_landmarks[i]
                     break
 
@@ -754,6 +768,14 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
 
             fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-3)
             t_prev = now
+            state.fps = fps
+
+            if state.publish:  # picture for the app window
+                view = frame.copy()
+                draw(view, lm, gm.state, False, None, fps,
+                     gm.scroll_ref if gm.state == "scroll" else None, gm.SCROLL_DEADZONE, label=False)
+                view = cv2.resize(view, (400, int(400 * h / w)), interpolation=cv2.INTER_AREA)
+                state.frame = cv2.cvtColor(view, cv2.COLOR_BGR2RGB)
 
             if state.show_preview:
                 draw(frame, lm, gm.state, False, gm.margin if gm.mode == "absolute" else None, fps,
@@ -811,74 +833,358 @@ def tray_image(paused):
     return img
 
 
-def run_tray(state, tracker_thread, gm):
+def tray_supported():
+    if sys.platform == "darwin":
+        return False  # the menu bar icon would need the main thread, which the window uses
+    try:
+        import pystray  # noqa: F401
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def make_tray(state, gm, post):
+    """Tray icon with a menu. Runs on its own thread; anything that touches the window is
+    sent to it with post(...)."""
     import pystray
     from pystray import Menu, MenuItem as Item
 
-    def on_toggle_autostart(icon, item):
-        try:
-            set_autostart(not autostart_enabled())
-        except Exception as e:  # noqa: BLE001
-            notify(f"Could not change the start-at-login setting:\n{e}")
-        icon.update_menu()
-
-    def on_toggle_preview(icon, item):
-        state.show_preview = not state.show_preview
-        icon.update_menu()
-
-    def on_quit(icon, item):
-        state.quit = True
-        icon.stop()
-
-    def speed_item(label, table, attr, key):
+    def set_hand(name):
         def pick(icon, item):
-            setattr(gm, attr, table[label])
-            save_settings(**{key: label})
-            icon.update_menu()
+            post("hand", name)
+        return Item(f"{name} hand", pick, checked=lambda it: state.hand == name, radio=True)
+
+    def speed_item(label, table, attr):
+        def pick(icon, item):
+            post(attr, table[label])
         return Item(label, pick, checked=lambda it: abs(getattr(gm, attr) - table[label]) < 1e-6, radio=True)
 
-    icon = pystray.Icon(
-        "GhostMouse", tray_image(False), APP_NAME,
+    def toggle_autostart(icon, item):
+        post("autostart", not autostart_enabled())
+
+    return pystray.Icon(
+        "GhostMouse", tray_image(state.paused), APP_NAME,
         menu=Menu(
-            Item(lambda i: "Ghost Mouse: paused" if state.paused else "Ghost Mouse: on", None, enabled=False),
+            Item("Open Ghost Mouse", lambda i, it: post("show"), default=True),
             Menu.SEPARATOR,
-            Item("Pause  (Ctrl+Alt+H)", lambda i, it: state.toggle_pause(),
-                 checked=lambda it: state.paused, default=True),
-            Item("Show camera", on_toggle_preview, checked=lambda it: state.show_preview),
-            Item("Cursor speed", Menu(*[speed_item(n, SPEEDS, "speed", "speed") for n in SPEEDS])),
-            Item("Scroll speed", Menu(*[speed_item(n, SCROLL_SPEEDS, "scroll_speed", "scroll_speed")
-                                        for n in SCROLL_SPEEDS])),
-            Item("Start when computer starts", on_toggle_autostart, checked=lambda it: autostart_enabled()),
+            Item("Pause  (Ctrl+Alt+H)", lambda i, it: post("pause"),
+                 checked=lambda it: state.paused),
+            Item("Hand", Menu(set_hand("Right"), set_hand("Left"))),
+            Item("Cursor speed", Menu(*[speed_item(n, SPEEDS, "speed") for n in SPEEDS])),
+            Item("Scroll speed", Menu(*[speed_item(n, SCROLL_SPEEDS, "scroll_speed") for n in SCROLL_SPEEDS])),
+            Item("Start when computer starts", toggle_autostart, checked=lambda it: autostart_enabled()),
             Menu.SEPARATOR,
-            Item("Quit", on_quit),
+            Item("Quit", lambda i, it: post("quit")),
         ))
 
-    def on_change():
-        if state.quit:
-            icon.stop()
-            return
-        icon.icon = tray_image(state.paused)
-        icon.title = f"{APP_NAME} (paused)" if state.paused else APP_NAME
-        icon.update_menu()
 
-    def setup(icon):
-        icon.visible = True
-        state.on_change = on_change
-        tracker_thread.start()
+# ---------------------------------------------------------------- app window
+GESTURES = [
+    ("Open hand, move it", "Move the cursor. Small slow moves are precise, flick to go far."),
+    ("Thumb + index pinch", "Left click. Hold the pinch to drag."),
+    ("Thumb + middle pinch", "Right click."),
+    ("Peace sign, tilt + hold", "Scroll. Tilt up or down and hold; further = faster."),
+    ("Fist", "Freeze the cursor so you can move your hand back."),
+]
+
+STATUS_TEXT = {
+    "move": "Tracking your hand", "click": "Click", "drag": "Dragging", "right click": "Right click",
+    "scroll": "Scrolling", "clutch (fist)": "Cursor frozen (fist)", "no hand": "Show your hand to the camera",
+}
+
+
+class ControlPanel:
+    """The Ghost Mouse window. Runs on the main thread (Tk requires it). The tracking loop
+    and the tray talk to it only through the post() queue and shared state."""
+
+    BG, PANEL, LINE, TEXT, MUTED = "#0d0e14", "#161823", "#2a2e42", "#e9eaf2", "#9a9fb8"
+    ACCENT, OK, WARN = "#7c6cff", "#36d6b5", "#f5a524"
+
+    def __init__(self, state, gm, has_tray, start_hidden):
+        import queue
+        import tkinter as tk
+        from tkinter import ttk
+        self.tk, self.ttk = tk, ttk
+        self.state, self.gm, self.has_tray = state, gm, has_tray
+        self.queue = queue.Queue()
+        self.tray = None
+        self.photo = None
+
+        self.root = root = tk.Tk()
+        root.title(APP_NAME)
+        root.configure(bg=self.BG)
+        root.resizable(False, False)
         try:
-            icon.notify("Ghost Mouse is running. Use the tray icon to pause, show the camera or quit. "
-                        "Ctrl+Alt+H pauses from anywhere.", APP_NAME)
-        except Exception:  # noqa: BLE001 - not every tray supports notifications
+            from PIL import ImageTk
+            self._icon = ImageTk.PhotoImage(tray_image(False))
+            root.iconphoto(True, self._icon)
+        except Exception:  # noqa: BLE001 - cosmetic
+            pass
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._style()
+        self._build()
+        if start_hidden and has_tray:
+            root.withdraw()
+        self.refresh()
+        root.after(40, self.poll)
+
+    # ---------------------------------------------------------- look
+    def _style(self):
+        st = self.ttk.Style(self.root)
+        try:
+            st.theme_use("clam")
+        except Exception:  # noqa: BLE001
+            pass
+        B, P, L, T, M, A = self.BG, self.PANEL, self.LINE, self.TEXT, self.MUTED, self.ACCENT
+        st.configure(".", background=B, foreground=T, fieldbackground=P, bordercolor=L,
+                     font=("Segoe UI", 10) if sys.platform == "win32" else ("Helvetica", 11))
+        st.configure("Panel.TFrame", background=P)
+        st.configure("Panel.TLabel", background=P, foreground=T)
+        st.configure("Muted.TLabel", background=P, foreground=M)
+        st.configure("Head.TLabel", background=B, foreground=T, font=("Segoe UI", 16, "bold")
+                     if sys.platform == "win32" else ("Helvetica", 18, "bold"))
+        st.configure("Section.TLabel", background=P, foreground=T, font=("Segoe UI", 10, "bold")
+                     if sys.platform == "win32" else ("Helvetica", 11, "bold"))
+        st.configure("Status.TLabel", background=B, foreground=self.OK)
+        st.configure("TButton", background=P, foreground=T, bordercolor=L, padding=(12, 6))
+        st.map("TButton", background=[("active", "#262a3d")])
+        st.configure("Accent.TButton", background=A, foreground="white", bordercolor=A, padding=(14, 8))
+        st.map("Accent.TButton", background=[("active", "#6b5bf0")])
+        st.configure("TRadiobutton", background=P, foreground=T, indicatorcolor=B)
+        st.map("TRadiobutton", indicatorcolor=[("selected", A)], background=[("active", P)])
+        st.configure("TCheckbutton", background=P, foreground=T, indicatorbackground=B,
+                     indicatorforeground="white", indicatorcolor=B)
+        st.map("TCheckbutton", indicatorcolor=[("selected", A)], indicatorbackground=[("selected", A)],
+               background=[("active", P)])
+        st.configure("Horizontal.TScale", background=P, troughcolor=B)
+
+    def _build(self):
+        tk, ttk, root = self.tk, self.ttk, self.root
+        top = ttk.Frame(root, padding=(16, 14, 16, 8))
+        top.grid(row=0, column=0, columnspan=2, sticky="ew")
+        ttk.Label(top, text=APP_NAME, style="Head.TLabel").pack(side="left")
+        self.pause_btn = ttk.Button(top, text="Pause", style="Accent.TButton", command=self.toggle_pause)
+        self.pause_btn.pack(side="right")
+        self.status = ttk.Label(top, text="", style="Status.TLabel")
+        self.status.pack(side="right", padx=12)
+
+        # left: camera
+        cam = ttk.Frame(root, style="Panel.TFrame", padding=12)
+        cam.grid(row=1, column=0, sticky="n", padx=(16, 8), pady=(0, 16))
+        self.preview = tk.Label(cam, bg="#000000", fg=self.MUTED, width=400, height=300,
+                                text="Camera preview off", compound="center")
+        self.preview.pack()
+        row = ttk.Frame(cam, style="Panel.TFrame")
+        row.pack(fill="x", pady=(8, 0))
+        self.show_cam = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row, text="Show camera", variable=self.show_cam,
+                        command=self.refresh).pack(side="left")
+        self.fps_label = ttk.Label(row, text="", style="Muted.TLabel")
+        self.fps_label.pack(side="right")
+
+        # right: settings + guide
+        side = ttk.Frame(root, style="Panel.TFrame", padding=14)
+        side.grid(row=1, column=1, sticky="n", padx=(8, 16), pady=(0, 16))
+
+        ttk.Label(side, text="Which hand?", style="Section.TLabel").pack(anchor="w")
+        hand_row = ttk.Frame(side, style="Panel.TFrame")
+        hand_row.pack(anchor="w", pady=(6, 14))
+        self.hand_var = tk.StringVar(value=self.state.hand)
+        self.hand_btns = {}
+        for name in ("Right", "Left"):  # two buttons; the chosen one is highlighted
+            b = ttk.Button(hand_row, text=f"{name} hand", command=lambda n=name: self.set_hand(n))
+            b.pack(side="left", padx=(0, 8))
+            self.hand_btns[name] = b
+        self._show_hand()
+
+        self.speed_var = tk.DoubleVar(value=self.gm.speed)
+        self.scroll_var = tk.DoubleVar(value=self.gm.scroll_speed)
+        self._slider(side, "Cursor speed", self.speed_var, 0.4, 2.5, "speed")
+        self._slider(side, "Scroll speed", self.scroll_var, 0.3, 3.0, "scroll_speed")
+
+        self.auto_var = tk.BooleanVar(value=autostart_enabled())
+        ttk.Checkbutton(side, text="Start when computer starts", variable=self.auto_var,
+                        command=lambda: self.set_autostart(self.auto_var.get())).pack(anchor="w", pady=(4, 12))
+
+        ttk.Label(side, text="Gestures", style="Section.TLabel").pack(anchor="w")
+        for g, what in GESTURES:
+            f = ttk.Frame(side, style="Panel.TFrame")
+            f.pack(fill="x", pady=2)
+            ttk.Label(f, text=g, style="Panel.TLabel", width=22).pack(side="left", anchor="n")
+            ttk.Label(f, text=what, style="Muted.TLabel", wraplength=230, justify="left").pack(side="left")
+
+        bottom = ttk.Frame(root, padding=(16, 0, 16, 14))
+        bottom.grid(row=2, column=0, columnspan=2, sticky="ew")
+        hint = ("Ctrl+Alt+H pauses from anywhere. Closing this window keeps Ghost Mouse running "
+                "in the tray." if self.has_tray else "Ctrl+Alt+H pauses from anywhere.")
+        ttk.Label(bottom, text=hint, foreground=self.MUTED).pack(side="left")
+        ttk.Button(bottom, text="Quit", command=self.quit).pack(side="right")
+
+    def _slider(self, parent, title, var, lo, hi, attr):
+        ttk = self.ttk
+        head = ttk.Frame(parent, style="Panel.TFrame")
+        head.pack(fill="x")
+        ttk.Label(head, text=title, style="Section.TLabel").pack(side="left")
+        val = ttk.Label(head, text="", style="Muted.TLabel")
+        val.pack(side="right")
+
+        def changed(_=None):
+            v = round(var.get(), 2)
+            val.configure(text="slow" if v < 0.8 else "fast" if v > 1.3 else "normal")
+            setattr(self.gm, attr, v)
+
+        def saved(_=None):
+            save_settings(**{attr: round(var.get(), 2)})
+            self.update_tray()
+        s = ttk.Scale(parent, from_=lo, to=hi, variable=var, command=changed, length=300)
+        s.pack(fill="x", pady=(2, 12))
+        s.bind("<ButtonRelease-1>", saved)
+        changed()
+        setattr(self, f"_{attr}_label", changed)
+
+    # ---------------------------------------------------------- actions
+    def post(self, *msg):
+        """Thread-safe: ask the window (main thread) to do something."""
+        self.queue.put(msg)
+
+    def toggle_pause(self):
+        self.state.toggle_pause()
+
+    def set_hand(self, name):
+        if name not in ("Right", "Left"):
+            return
+        self.state.hand = name
+        self.gm.release_all()
+        self.hand_var.set(name)
+        self._show_hand()
+        save_settings(hand=name)
+        self.update_tray()
+
+    def _show_hand(self):
+        for name, b in self.hand_btns.items():
+            b.configure(style="Accent.TButton" if self.hand_var.get() == name else "TButton")
+
+    def set_autostart(self, on):
+        try:
+            set_autostart(on)
+        except Exception as e:  # noqa: BLE001
+            notify(f"Could not change the start-at-login setting:\n{e}")
+        self.auto_var.set(autostart_enabled())
+        self.update_tray()
+
+    def show(self):
+        self.root.deiconify()
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except Exception:  # noqa: BLE001
             pass
 
-    icon.run(setup=setup)
+    def on_close(self):
+        if self.has_tray:
+            self.root.withdraw()  # keep running in the tray
+        else:
+            self.quit()
+
+    def quit(self):
+        self.state.quit = True
+        if self.tray is not None:
+            try:
+                self.tray.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        self.root.destroy()
+
+    def update_tray(self):
+        if self.tray is None:
+            return
+        try:
+            self.tray.icon = tray_image(self.state.paused)
+            self.tray.title = f"{APP_NAME} (paused)" if self.state.paused else APP_NAME
+            self.tray.update_menu()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---------------------------------------------------------- updates
+    def refresh(self):
+        """Update everything that depends on shared state."""
+        paused = self.state.paused
+        self.pause_btn.configure(text="Resume" if paused else "Pause")
+        if paused:
+            self.status.configure(text="Paused (camera off)", foreground=self.WARN)
+        elif self.state.quit:
+            self.status.configure(text="Stopped", foreground=self.WARN)
+        else:
+            st = self.gm.state
+            self.status.configure(text=STATUS_TEXT.get(st, st),
+                                  foreground=self.MUTED if st == "no hand" else self.OK)
+        if self.hand_var.get() != self.state.hand:
+            self.hand_var.set(self.state.hand)
+            self._show_hand()
+        self.update_tray()
+
+    def poll(self):
+        import queue
+        try:
+            while True:
+                msg = self.queue.get_nowait()
+                kind, arg = msg[0], (msg[1] if len(msg) > 1 else None)
+                if kind == "show":
+                    self.show()
+                elif kind == "pause":
+                    self.toggle_pause()
+                elif kind == "hand":
+                    self.set_hand(arg)
+                elif kind in ("speed", "scroll_speed"):
+                    setattr(self.gm, kind, arg)
+                    (self.speed_var if kind == "speed" else self.scroll_var).set(arg)
+                    getattr(self, f"_{kind}_label")()
+                    save_settings(**{kind: arg})
+                    self.update_tray()
+                elif kind == "autostart":
+                    self.set_autostart(arg)
+                elif kind == "refresh":
+                    self.refresh()
+                elif kind == "quit":
+                    self.quit()
+                    return
+        except queue.Empty:
+            pass
+        if self.state.quit:  # tracking stopped (e.g. camera unplugged)
+            self.quit()
+            return
+
+        visible = self.root.state() != "withdrawn"
+        self.state.publish = visible and self.show_cam.get() and not self.state.paused
+        if visible:
+            self.refresh_status_light()
+            frame = self.state.frame
+            if self.state.publish and frame is not None:
+                from PIL import Image, ImageTk
+                self.photo = ImageTk.PhotoImage(Image.fromarray(frame))
+                self.preview.configure(image=self.photo, text="", width=frame.shape[1], height=frame.shape[0])
+            else:
+                self.photo = None
+                text = ("Paused" if self.state.paused else
+                        "Starting camera..." if self.show_cam.get() else "Camera preview off")
+                self.preview.configure(image="", text=text, width=55, height=17)
+            self.fps_label.configure(text=f"{self.state.fps:.0f} fps" if self.state.publish else "")
+        self.root.after(40, self.poll)
+
+    def refresh_status_light(self):
+        if not self.state.paused and not self.state.quit:
+            st = self.gm.state
+            self.status.configure(text=STATUS_TEXT.get(st, st),
+                                  foreground=self.MUTED if st == "no hand" else self.OK)
+
+    def run(self):
+        self.root.mainloop()
 
 
-def tray_supported():
-    if sys.platform == "darwin":
-        return False  # OpenCV's window and the menu bar icon both need the main thread there
+def ui_supported():
     try:
-        import pystray  # noqa: F401
+        import tkinter  # noqa: F401
+        from PIL import ImageTk  # noqa: F401
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -888,16 +1194,17 @@ def tray_supported():
 def main():
     ap = argparse.ArgumentParser(description="Control the mouse with your hand.")
     ap.add_argument("--camera", type=int, default=0, help="webcam index (default 0)")
-    ap.add_argument("--hand", choices=["Right", "Left"], default="Right", help="hand to track")
+    ap.add_argument("--hand", choices=["Right", "Left"], help="hand to track (default: app setting, Right)")
     ap.add_argument("--margin", type=float, default=0.18,
-                    help="unused border of the camera view, 0-0.4 (bigger = less hand movement)")
-    ap.add_argument("--speed", type=float, help="cursor speed multiplier (default: tray setting, 1.0)")
-    ap.add_argument("--scroll-speed", type=float, help="scroll speed multiplier (default: tray setting, 1.0)")
+                    help="--absolute mode: unused border of the camera view, 0-0.4")
+    ap.add_argument("--speed", type=float, help="cursor speed multiplier (default: app setting, 1.0)")
+    ap.add_argument("--scroll-speed", type=float, help="scroll speed multiplier (default: app setting, 1.0)")
     ap.add_argument("--absolute", action="store_true",
                     help="hand position maps straight to the screen (needs bigger arm movements)")
+    ap.add_argument("--minimized", action="store_true", help="start hidden in the tray (used at login)")
     ap.add_argument("--window", action="store_true",
-                    help="run with the camera window instead of the tray icon")
-    ap.add_argument("--no-preview", action="store_true", help="start without the camera window")
+                    help="simple mode: an OpenCV camera window only (p = pause, q = quit)")
+    ap.add_argument("--no-preview", action="store_true", help="--window mode without the camera window")
     ap.add_argument("--autostart", choices=["on", "off"], help="start at login on/off, then exit")
     # parse_known_args: macOS may pass extra args (e.g. -psn_0_12345) to a double-clicked .app
     args, _ = ap.parse_known_args()
@@ -916,12 +1223,15 @@ def main():
                 if sys.platform.startswith("linux") else "")
         fatal(f"Cannot control the mouse on this system:\n{_PYNPUT_ERROR}{hint}")
 
-    tray_mode = not args.window and tray_supported()
+    use_ui = not args.window and ui_supported()
+    has_tray = use_ui and tray_supported()
     ensure_model()
     sw, sh = screen_size()
     cfg = load_settings()
-    speed = args.speed if args.speed is not None else SPEEDS.get(cfg.get("speed"), 1.0)
-    scroll = args.scroll_speed if args.scroll_speed is not None else SCROLL_SPEEDS.get(cfg.get("scroll_speed"), 1.0)
+    speed = args.speed if args.speed is not None else setting_number(cfg.get("speed"), SPEEDS)
+    scroll = (args.scroll_speed if args.scroll_speed is not None
+              else setting_number(cfg.get("scroll_speed"), SCROLL_SPEEDS))
+    hand = args.hand or (cfg.get("hand") if cfg.get("hand") in ("Right", "Left") else "Right")
     gm = GestureMouse(sw, sh, args.margin, scroll, speed, "absolute" if args.absolute else "relative")
     check_macos_accessibility()
 
@@ -936,23 +1246,37 @@ def main():
     landmarker = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
         base_options=BaseOptions(model_asset_path=MODEL_PATH),
         running_mode=vision.RunningMode.VIDEO,
-        num_hands=2,  # detect both, so the left hand can't be mistaken for the right
+        num_hands=2,  # detect both, so the other hand can't be mistaken for this one
         min_hand_detection_confidence=0.6,
         min_tracking_confidence=0.5,
     ))
 
-    # Tray mode starts hidden; window mode shows the camera unless --no-preview.
-    state = AppState(show_preview=not tray_mode and not args.no_preview)
+    state = AppState(show_preview=not use_ui and not args.no_preview, hand=hand)
     start_hotkey(state)
-    print(f"Screen {sw}x{sh}. Tracking your {args.hand.lower()} hand. Ctrl+Alt+H = pause.")
+    print(f"Screen {sw}x{sh}. Tracking your {hand.lower()} hand. Ctrl+Alt+H = pause.")
     try:
-        if tray_mode:
+        if use_ui:
             import threading
+            ui = ControlPanel(state, gm, has_tray, start_hidden=args.minimized)
+            state.on_change = lambda: ui.post("refresh")  # called from other threads
+            if has_tray:
+                try:
+                    ui.tray = make_tray(state, gm, ui.post)
+                    if sys.platform == "win32":
+                        ui.tray.run_detached()
+                    else:
+                        # pystray's X11 run_detached() starts its setup step twice; one copy
+                        # never finishes and delays quitting by 5 s. Run it in a thread instead.
+                        threading.Thread(target=ui.tray.run, daemon=True).start()
+                except Exception as e:  # noqa: BLE001 - the window still works without a tray
+                    print(f"Tray icon unavailable: {e}", file=sys.stderr)
+                    ui.tray, ui.has_tray = None, False
+                    ui.show()
             t = threading.Thread(target=run_tracker, args=(args, state, gm, cap, landmarker, True), daemon=True)
-            run_tray(state, t, gm)
+            t.start()
+            ui.run()
             state.quit = True
-            if t.is_alive():
-                t.join(timeout=3)
+            t.join(timeout=3)
         else:
             print("p = pause, q = quit (in the camera window).")
             run_tracker(args, state, gm, cap, landmarker, False)
