@@ -1,4 +1,4 @@
-# Hand Mouse
+# Ghost Mouse
 
 Control your mouse with your right hand using your webcam.
 
