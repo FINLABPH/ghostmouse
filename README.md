@@ -56,12 +56,29 @@ Keep your hand low and relaxed: it doesn't need to point at the screen. Movement
 relative to your hand's size, so it feels the same whether you sit close to the camera or far away.
 Works across all your monitors.
 
+## Gaming: Trigger style + Game mode
+Choose **Gesture style → Trigger (games)** and tick **Game mode** (Windows/Linux):
+
+| Gesture | Action |
+|---|---|
+| Point with your index finger (finger gun) | Aim / move |
+| Thumb down onto the side of your index | Left button, held while down (shoot, drag) |
+| Middle finger up next to the index | Right button, held while up (aim down sights) |
+| Index + pinky up, tilt and hold | Scroll (switch weapons) |
+| Fist | Freeze |
+| Hand at the left/right edge | Keep turning |
+
+Game mode sends raw mouse movement like a real mouse (games ignore cursor jumps), with no
+acceleration and lighter smoothing, so your aim stays predictable. Tune it with **Cursor speed**.
+
 ## Options
     --camera 1           use another webcam
     --speed 1.5          faster cursor (also in the tray menu)
     --scroll-speed 2     faster scrolling (also in the tray menu)
     --hand Left          track the left hand (also in the app window)
     --pointer finger     move with the index finger (also in the app window)
+    --style trigger      finger-gun gestures (also in the app window)
+    --game               game mode: raw mouse movement (also in the app window)
     --minimized          start hidden in the tray
     --window             simple mode: camera window only, no app window
     --absolute           old mode: hand position maps straight to the screen

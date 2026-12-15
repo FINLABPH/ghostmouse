@@ -216,13 +216,97 @@ def open_camera(index, tries):
     for i in range(tries):
         cap = cv2.VideoCapture(index)
         if cap.isOpened():
+            # Less lag: compressed frames allow 60 fps on most webcams over USB, and a
+            # 1-frame buffer stops old frames piling up. Cameras ignore what they can't do.
+            try:
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            except Exception:  # noqa: BLE001
+                pass
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            cap.set(cv2.CAP_PROP_FPS, 60)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             return cap
         cap.release()
         if i + 1 < tries:
             time.sleep(1.0)  # e.g. macOS camera-permission prompt still open on first launch
     return None
+
+
+class FrameGrabber:
+    """Reads the camera on its own thread and keeps only the newest frame, so hand tracking
+    always works on what the camera sees now (not on frames queued while it was busy)."""
+
+    def __init__(self, cap):
+        import threading
+        self.cap = cap
+        self.cond = threading.Condition()
+        self.frame, self.seq, self.stopped = None, 0, False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while not self.stopped:
+            ok, frame = self.cap.read()
+            if ok and frame is not None:
+                with self.cond:
+                    self.frame, self.seq = frame, self.seq + 1
+                    self.cond.notify_all()
+            else:
+                time.sleep(0.01)
+
+    def read(self, last_seq, timeout=0.5):
+        """Wait for a frame newer than last_seq. Returns (ok, frame, seq)."""
+        with self.cond:
+            self.cond.wait_for(lambda: self.seq != last_seq or self.stopped, timeout)
+            if self.seq == last_seq:
+                return False, None, last_seq
+            return True, self.frame, self.seq
+
+    def release(self):
+        self.stopped = True
+        with self.cond:
+            self.cond.notify_all()
+        self.thread.join(timeout=1.0)
+        self.cap.release()
+
+
+# ---------------------------------------------------------------- raw mouse movement (games)
+_xdisplay = None
+
+
+def send_relative(dx, dy):
+    """Move the mouse by (dx, dy) like a real mouse does. Games that read raw mouse input
+    ignore cursor jumps (setting a position), but they see this."""
+    global _xdisplay
+    if not dx and not dy:
+        return
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class MOUSEINPUT(ctypes.Structure):
+            _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                        ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                        ("dwExtraInfo", ctypes.c_size_t)]
+
+        class INPUT(ctypes.Structure):
+            _fields_ = [("type", wintypes.DWORD), ("mi", MOUSEINPUT)]
+
+        inp = INPUT(0, MOUSEINPUT(int(dx), int(dy), 0, 0x0001, 0, 0))  # INPUT_MOUSE, MOUSEEVENTF_MOVE
+        ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+    elif sys.platform.startswith("linux"):
+        from Xlib import X, display
+        from Xlib.ext import xtest
+        if _xdisplay is None:
+            _xdisplay = display.Display()
+        xtest.fake_input(_xdisplay, X.MotionNotify, detail=True, x=int(dx), y=int(dy))  # relative
+        _xdisplay.sync()
+    else:
+        raise NotImplementedError
+
+
+RAW_MOUSE = sys.platform == "win32" or sys.platform.startswith("linux")
 
 
 class OneEuro:
@@ -272,17 +356,25 @@ class GestureMouse:
     MAX_GAIN = 6.0      # ...and when flicking fast
     REF_PALM = 0.18     # typical palm length (wrist to middle knuckle) as a fraction of the frame
     PRE_PINCH = 0.5     # finger mode: hold the cursor once the thumb comes this close (pinch units)
+    GAME_GAIN = 2.5     # game mode: fixed gain (no acceleration), so aim is predictable
+    TRIG_ON = 0.33      # trigger style: thumb this close to the index base = button down
+    TRIG_OFF = 0.45     # ...and this far = button up
     EDGE = 0.10         # hand this close to the camera's edge keeps the cursor gliding that way
     GLIDE = 1.2         # glide speed at the very edge, in main-screen widths per second
 
     def __init__(self, screen_w, screen_h, margin=0.18, scroll_speed=1.0, speed=1.0, mode="relative",
-                 bounds=None, pointer="hand"):
+                 bounds=None, pointer="hand", style="pinch", game=False):
         self.mouse = Controller()
         self.sw, self.sh = screen_w, screen_h   # main screen: sets the feel of the movement
         # area the cursor may go: all monitors (x, y, w, h); a left/upper monitor is negative
         self.bx, self.by, self.bw, self.bh = bounds or (0, 0, screen_w, screen_h)
         self.pointer = pointer  # "hand" = follow the knuckles, "finger" = follow the index tip
         self.palm = None        # smoothed palm length, so distance from the camera doesn't matter
+        self.style = style      # "pinch" (thumb+finger pinches) or "trigger" (finger-gun, for games)
+        self.game = False       # game mode: raw mouse movement, no acceleration, less smoothing
+        self.right_down = False # trigger style holds the right button while the middle finger is up
+        self.right_conf = 0
+        self.rx = self.ry = 0.0 # sub-pixel remainder of raw movement
         self.margin = min(max(margin, 0.0), 0.45)
         self.scroll_speed = scroll_speed
         self.speed = speed    # cursor speed multiplier (relative mode)
@@ -294,6 +386,15 @@ class GestureMouse:
         self.last_t = None
         self.released_at = -1.0
         self.gliding = False
+        self.set_game(game)
+
+    def set_game(self, on):
+        """Game mode: raw relative mouse movement (games that read raw input ignore cursor
+        jumps), a fixed gain with no acceleration, and lighter smoothing for less lag."""
+        self.game = bool(on) and RAW_MOUSE
+        self.fx, self.fy = (OneEuro(2.5, 0.05), OneEuro(2.5, 0.05)) if self.game else (OneEuro(), OneEuro())
+        self.prev_h = None
+        self.rx = self.ry = 0.0
         self.aspect = 1.0  # camera width / height, so distances aren't squashed sideways
         self.fx, self.fy = OneEuro(), OneEuro()
         self.left_down = False
@@ -311,6 +412,9 @@ class GestureMouse:
         if self.left_down:
             self.mouse.release(Button.left)
             self.left_down = False
+        if self.right_down:
+            self.mouse.release(Button.right)
+            self.right_down = False
         self.right_pinched = False
         self.right_count = 0
         self.pose, self.pose_count = None, 0
@@ -363,6 +467,9 @@ class GestureMouse:
         # Track the knuckles rather than a fingertip: they barely move when you pinch.
         ax = (lm[INDEX_MCP].x + lm[MIDDLE_MCP].x) / 2
         ay = (lm[INDEX_MCP].y + lm[MIDDLE_MCP].y) / 2
+        if self.style == "trigger":
+            self._update_trigger(lm, now, dt, size, idx, mid, ring, pinky, ax, ay)
+            return
 
         # --- classify the hand pose
         curled = not (idx or mid or ring or pinky)
@@ -401,28 +508,8 @@ class GestureMouse:
 
         # --- scroll: index + middle up, ring + pinky down, no pinch
         if pose == "scroll":
-            # Joystick: where you make the peace sign is "neutral". Hold your hand a little
-            # above it to keep scrolling up, below to scroll down; further = faster.
-            if self.scroll_ref is None:
-                self.scroll_ref = ay
-                self.scroll_acc = 0.0
-            off = self.scroll_ref - ay  # > 0: hand is higher than where it started
-            mag = max(abs(off) - self.SCROLL_DEADZONE, 0.0)
-            if mag > 0:
-                rate = self.SCROLL_MAX * self.scroll_speed * min(mag / 0.15, 1.0) ** 1.5
-                self.scroll_acc += math.copysign(rate * dt, off)
-            # Windows accepts fractions of a notch (smooth); elsewhere send whole notches.
-            unit = 0.1 if sys.platform == "win32" else 1.0
-            steps = int(self.scroll_acc / unit) * unit
-            if steps:
-                self.mouse.scroll(0, steps)
-                self.scroll_acc -= steps
             self.right_pinched, self.right_count = False, 0
-            self.prev_h = None
-            self.fx.reset()
-            self.fy.reset()
-            self.resume = True
-            self.state = "scroll"
+            self._scroll_joystick(ay, dt)
             return
         self.scroll_ref = None
 
@@ -468,7 +555,7 @@ class GestureMouse:
         # palm length (smoothed): movement is measured in palms, so sitting further from the
         # camera (smaller hand in the picture) doesn't mean moving more
         self.palm = size if self.palm is None else 0.9 * self.palm + 0.1 * size
-        if self.mode == "relative":
+        if self.mode == "relative" or self.game:
             self._move_relative(px, py, now, dt, hold)
         else:
             self._move_absolute(ax, ay, now, hold)
@@ -479,6 +566,91 @@ class GestureMouse:
             self.state = "right click"
         else:
             self.state = "move"
+
+    def _update_trigger(self, lm, now, dt, size, idx, mid, ring, pinky, ax, ay):
+        """Finger-gun style, made for games but fine everywhere:
+          point with the index finger ........ aim / move
+          thumb down onto the index finger ... left button (held while down: shoot, drag)
+          middle finger up too ............... right button (held: aim down sights)
+          index + pinky up, tilt and hold .... scroll (switch weapons)
+          fist ............................... freeze the cursor"""
+        d = self._dist
+        thumb = min(d(lm[THUMB_TIP], lm[INDEX_PIP]), d(lm[THUMB_TIP], lm[INDEX_MCP])) / size
+        if not (idx or mid or ring or pinky):
+            pose = "fist"
+        elif idx and pinky and not mid and not ring:
+            pose = "scroll"
+        else:
+            pose = "aim"
+        if pose == self.pose:
+            self.pose_count += 1
+        else:
+            self.pose, self.pose_count = pose, 1
+        if pose != "aim" and self.pose_count < self.CONFIRM:
+            return  # not confirmed yet (could be a one-frame misdetection)
+
+        if pose == "fist":
+            self.release_all()
+            self.resume = True
+            self.state = "clutch (fist)"
+            return
+        if pose == "scroll":
+            self._release_left()
+            if self.right_down:
+                self.mouse.release(Button.right)
+                self.right_down = False
+            self._scroll_joystick(ay, dt)
+            return
+        self.scroll_ref = None
+
+        # left button: thumb pressed against the side of the index finger
+        if not self.left_down and thumb < self.TRIG_ON:
+            self.mouse.press(Button.left)
+            self.left_down, self.left_since = True, now
+        elif self.left_down and thumb > self.TRIG_OFF:
+            self._release_left()
+            self.released_at = now
+        # right button: middle finger raised next to the index (2 frames to confirm)
+        want_right = idx and mid and not ring and not pinky
+        self.right_conf = self.right_conf + 1 if want_right != self.right_down else 0
+        if self.right_conf >= self.CONFIRM:
+            (self.mouse.press if want_right else self.mouse.release)(Button.right)
+            self.right_down, self.right_conf = want_right, 0
+
+        # movement: games need the aim to keep moving while shooting, so no click hold there
+        frozen = self.left_down and now - self.left_since < self.CLICK_FREEZE
+        just_released = now - self.released_at < self.CLICK_FREEZE
+        hold = not self.game and (frozen or just_released)
+        px, py = (lm[INDEX_TIP].x, lm[INDEX_TIP].y) if self.pointer == "finger" else (ax, ay)
+        self.palm = size if self.palm is None else 0.9 * self.palm + 0.1 * size
+        if self.mode == "relative" or self.game:
+            self._move_relative(px, py, now, dt, hold)
+        else:
+            self._move_absolute(ax, ay, now, hold)
+        self.state = ("shoot" if self.left_down else "aim (right)" if self.right_down else "aim")
+
+    def _scroll_joystick(self, ay, dt):
+        """Joystick: where you make the scroll sign is "neutral". Hold your hand a little
+        above it to keep scrolling up, below to scroll down; further = faster."""
+        if self.scroll_ref is None:
+            self.scroll_ref = ay
+            self.scroll_acc = 0.0
+        off = self.scroll_ref - ay  # > 0: hand is higher than where it started
+        mag = max(abs(off) - self.SCROLL_DEADZONE, 0.0)
+        if mag > 0:
+            rate = self.SCROLL_MAX * self.scroll_speed * min(mag / 0.15, 1.0) ** 1.5
+            self.scroll_acc += math.copysign(rate * dt, off)
+        # Windows accepts fractions of a notch (smooth); elsewhere send whole notches.
+        unit = 0.1 if sys.platform == "win32" else 1.0
+        steps = int(self.scroll_acc / unit) * unit
+        if steps:
+            self.mouse.scroll(0, steps)
+            self.scroll_acc -= steps
+        self.prev_h = None
+        self.fx.reset()
+        self.fy.reset()
+        self.resume = True
+        self.state = "scroll"
 
     def _sync_cursor(self):
         """Start from the real cursor position (first frame, after a pause, or if the user
@@ -507,7 +679,6 @@ class GestureMouse:
         self.prev_h = (hx, hy)
         if hold:
             return
-        self._sync_cursor()
         # Sitting further away makes the hand (and its movements) smaller in the picture:
         # scale up to match, within reason.
         scale = min(max(self.REF_PALM / (self.palm or self.REF_PALM), 0.6), 3.0)
@@ -525,6 +696,20 @@ class GestureMouse:
             gx = (ax - (1 - e)) / e
         self.gliding = gx != 0.0
         glide = self.GLIDE * self.speed * self.sw * dt
+        if self.game:
+            # raw counts, fixed gain; the game decides what they mean (no cursor, no clamping)
+            g = self.speed * self.GAME_GAIN
+            self.rx += dx * g + gx * glide
+            self.ry += dy * g
+            ix, iy = int(self.rx), int(self.ry)
+            self.rx, self.ry = self.rx - ix, self.ry - iy
+            if ix or iy:
+                try:
+                    send_relative(ix, iy)
+                except Exception:  # noqa: BLE001 - e.g. no raw input on this system
+                    self.game = False
+            return
+        self._sync_cursor()
         self.cx = min(max(self.cx + dx * gain + gx * glide, self.bx), self.bx + self.bw - 1)
         self.cy = min(max(self.cy + dy * gain, self.by), self.by + self.bh - 1)
         pos = (int(round(self.cx)), int(round(self.cy)))
@@ -770,14 +955,16 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
     last_ts, fps, t_prev = 0, 0.0, time.monotonic()
     fail_since = None
     window_open = close_check = False
+    grab = FrameGrabber(cap) if cap is not None else None
+    seq = 0
     try:
         while not state.quit:
             # Paused: let go of the camera so its light turns off.
             if state.paused:
                 gm.release_all()
-                if cap is not None:
-                    cap.release()
-                    cap = None
+                if grab is not None:
+                    grab.release()
+                    grab = cap = None
                 state.frame = None
                 if not tray_mode and state.show_preview:
                     # Window mode: keep a window up so "p" can resume and "q" can quit.
@@ -805,10 +992,11 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
                     state.on_change()
                     notify("Could not turn the camera back on. Is another app using it?")
                     continue
+                grab, seq = FrameGrabber(cap), 0
                 gm.resume = True  # don't jump if the real mouse was used meanwhile
                 fail_since = None
 
-            ok, frame = cap.read()
+            ok, frame, seq = grab.read(seq)
             now = time.monotonic()
             if not ok or frame is None:
                 # Cameras sometimes drop a frame (or need a moment to start); only give up
@@ -819,7 +1007,6 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
                 elif now - fail_since > 3.0:
                     notify("The camera stopped sending pictures.")
                     break
-                time.sleep(0.03)
                 continue
             fail_since = None
 
@@ -891,8 +1078,8 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
     finally:
         state.quit = True
         gm.release_all()
-        if cap is not None:
-            cap.release()
+        if grab is not None:
+            grab.release()
         cv2.destroyAllWindows()
         state.on_change()
 
@@ -953,6 +1140,13 @@ def make_tray(state, gm, post):
                      checked=lambda it: gm.pointer == "hand", radio=True),
                 Item("Index finger", lambda i, it: post("pointer", "finger"),
                      checked=lambda it: gm.pointer == "finger", radio=True))),
+            Item("Gesture style", Menu(
+                Item("Pinch", lambda i, it: post("style", "pinch"),
+                     checked=lambda it: gm.style == "pinch", radio=True),
+                Item("Trigger (games)", lambda i, it: post("style", "trigger"),
+                     checked=lambda it: gm.style == "trigger", radio=True))),
+            Item("Game mode", lambda i, it: post("game", not gm.game), checked=lambda it: gm.game,
+                 enabled=RAW_MOUSE),
             Item("Cursor speed", Menu(*[speed_item(n, SPEEDS, "speed") for n in SPEEDS])),
             Item("Scroll speed", Menu(*[speed_item(n, SCROLL_SPEEDS, "scroll_speed") for n in SCROLL_SPEEDS])),
             Item("Start when computer starts", toggle_autostart, checked=lambda it: autostart_enabled()),
@@ -962,6 +1156,15 @@ def make_tray(state, gm, post):
 
 
 # ---------------------------------------------------------------- app window
+GESTURES_TRIGGER = [
+    ("Point with your index", "Aim / move. Other fingers curled, thumb up like a finger gun."),
+    ("Thumb down on index", "Left button. Hold it down to shoot or drag."),
+    ("Middle finger up too", "Right button, held while up (aim down sights)."),
+    ("Index + pinky up, tilt", "Scroll. Tilt up or down and hold (switch weapons)."),
+    ("Fist", "Freeze the cursor so you can move your hand back."),
+    ("Hand at the side edge", "Keeps turning / gliding that way."),
+]
+
 GESTURES = [
     ("Open hand, move it", "Move the cursor. Small slow moves are precise, flick to go far."),
     ("Thumb + index pinch", "Left click. Hold the pinch to drag."),
@@ -974,6 +1177,7 @@ GESTURES = [
 STATUS_TEXT = {
     "move": "Tracking your hand", "click": "Click", "drag": "Dragging", "right click": "Right click",
     "scroll": "Scrolling", "clutch (fist)": "Cursor frozen (fist)", "no hand": "Show your hand to the camera",
+    "aim": "Aiming", "shoot": "Left button down", "aim (right)": "Right button down",
 }
 
 
@@ -1093,6 +1297,21 @@ class ControlPanel:
         self.ptr_hint.pack(anchor="w", pady=(0, 12))
         self._show_pointer()
 
+        ttk.Label(side, text="Gesture style", style="Section.TLabel").pack(anchor="w")
+        sty_row = ttk.Frame(side, style="Panel.TFrame")
+        sty_row.pack(anchor="w", pady=(6, 6))
+        self.style_btns = {}
+        for key, label in (("pinch", "Pinch"), ("trigger", "Trigger (games)")):
+            b = ttk.Button(sty_row, text=label, command=lambda k=key: self.set_style(k))
+            b.pack(side="left", padx=(0, 8))
+            self.style_btns[key] = b
+        self.game_var = tk.BooleanVar(value=self.gm.game)
+        gcb = ttk.Checkbutton(side, text="Game mode (raw mouse for games, no acceleration)",
+                              variable=self.game_var, command=lambda: self.set_game(self.game_var.get()))
+        gcb.pack(anchor="w", pady=(0, 12))
+        if not RAW_MOUSE:
+            gcb.state(["disabled"])
+
         self.speed_var = tk.DoubleVar(value=self.gm.speed)
         self.scroll_var = tk.DoubleVar(value=self.gm.scroll_speed)
         self._slider(side, "Cursor speed", self.speed_var, 0.4, 2.5, "speed")
@@ -1102,12 +1321,10 @@ class ControlPanel:
         ttk.Checkbutton(side, text="Start when computer starts", variable=self.auto_var,
                         command=lambda: self.set_autostart(self.auto_var.get())).pack(anchor="w", pady=(4, 12))
 
-        ttk.Label(side, text="Gestures", style="Section.TLabel").pack(anchor="w")
-        for g, what in GESTURES:
-            f = ttk.Frame(side, style="Panel.TFrame")
-            f.pack(fill="x", pady=2)
-            ttk.Label(f, text=g, style="Panel.TLabel", width=22).pack(side="left", anchor="n")
-            ttk.Label(f, text=what, style="Muted.TLabel", wraplength=230, justify="left").pack(side="left")
+        ttk.Label(cam, text="Gestures", style="Section.TLabel").pack(anchor="w", pady=(14, 2))
+        self.guide = ttk.Frame(cam, style="Panel.TFrame")
+        self.guide.pack(fill="x")
+        self._show_style()
 
         bottom = ttk.Frame(root, padding=(16, 0, 16, 14))
         bottom.grid(row=2, column=0, columnspan=2, sticky="ew")
@@ -1155,6 +1372,33 @@ class ControlPanel:
         self._show_hand()
         save_settings(hand=name)
         self.update_tray()
+
+    def set_style(self, key):
+        if key not in ("pinch", "trigger"):
+            return
+        self.gm.release_all()
+        self.gm.style = key
+        save_settings(style=key)
+        self._show_style()
+        self.update_tray()
+
+    def set_game(self, on):
+        self.gm.release_all()
+        self.gm.set_game(on)
+        self.game_var.set(self.gm.game)
+        save_settings(game=self.gm.game)
+        self.update_tray()
+
+    def _show_style(self):
+        for key, b in self.style_btns.items():
+            b.configure(style="Accent.TButton" if self.gm.style == key else "TButton")
+        for w in self.guide.winfo_children():
+            w.destroy()
+        for g, what in (GESTURES_TRIGGER if self.gm.style == "trigger" else GESTURES):
+            f = self.ttk.Frame(self.guide, style="Panel.TFrame")
+            f.pack(fill="x", pady=2)
+            self.ttk.Label(f, text=g, style="Panel.TLabel", width=21).pack(side="left", anchor="n")
+            self.ttk.Label(f, text=what, style="Muted.TLabel", wraplength=210, justify="left").pack(side="left")
 
     def set_pointer(self, key):
         if key not in ("hand", "finger"):
@@ -1250,6 +1494,10 @@ class ControlPanel:
                     self.set_hand(arg)
                 elif kind == "pointer":
                     self.set_pointer(arg)
+                elif kind == "style":
+                    self.set_style(arg)
+                elif kind == "game":
+                    self.set_game(arg)
                 elif kind in ("speed", "scroll_speed"):
                     setattr(self.gm, kind, arg)
                     (self.speed_var if kind == "speed" else self.scroll_var).set(arg)
@@ -1316,6 +1564,10 @@ def main():
     ap.add_argument("--scroll-speed", type=float, help="scroll speed multiplier (default: app setting, 1.0)")
     ap.add_argument("--pointer", choices=["hand", "finger"],
                     help="move with the whole hand or just the index finger (default: app setting, hand)")
+    ap.add_argument("--style", choices=["pinch", "trigger"],
+                    help="gesture style: pinch, or trigger (finger-gun, for games)")
+    ap.add_argument("--game", action="store_true",
+                    help="game mode: raw mouse movement, no acceleration, less smoothing")
     ap.add_argument("--absolute", action="store_true",
                     help="hand position maps straight to the screen (needs bigger arm movements)")
     ap.add_argument("--minimized", action="store_true", help="start hidden in the tray (used at login)")
@@ -1350,8 +1602,10 @@ def main():
               else setting_number(cfg.get("scroll_speed"), SCROLL_SPEEDS))
     hand = args.hand or (cfg.get("hand") if cfg.get("hand") in ("Right", "Left") else "Right")
     pointer = args.pointer or (cfg.get("pointer") if cfg.get("pointer") in ("hand", "finger") else "hand")
+    style = args.style or (cfg.get("style") if cfg.get("style") in ("pinch", "trigger") else "pinch")
+    game = args.game or bool(cfg.get("game", False))
     gm = GestureMouse(sw, sh, args.margin, scroll, speed, "absolute" if args.absolute else "relative",
-                      bounds=desktop_bounds(sw, sh), pointer=pointer)
+                      bounds=desktop_bounds(sw, sh), pointer=pointer, style=style, game=game)
     check_macos_accessibility()
 
     # macOS shows the camera-permission prompt on first use; keep retrying while it's open.
