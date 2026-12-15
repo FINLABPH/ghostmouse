@@ -9,9 +9,13 @@ Get the file for your computer from the **Releases** page (right side of the rep
 
 - **Windows**: `HandMouse-Windows.zip` → unzip → double-click `HandMouse.exe`.
   If SmartScreen warns you, click *More info → Run anyway*.
-- **macOS**: `HandMouse-macOS.zip` → unzip → right-click `HandMouse.app` → *Open* (first time only).
-  Then allow it in System Settings → Privacy & Security → **Camera** and **Accessibility**.
-- **Linux**: `HandMouse-Linux.tar.gz` → extract → `./HandMouse`
+- **macOS (Apple Silicon, M1 and newer)**: `HandMouse-macOS.zip`. **Intel Mac**: `HandMouse-macOS-Intel.zip`.
+  Unzip and double-click `HandMouse.app`. The first time, macOS blocks it: open
+  System Settings → Privacy & Security, scroll down and click **Open Anyway**.
+  Then allow **Camera** and **Accessibility** for it in the same place.
+- **Linux**: `HandMouse-Linux.tar.gz` → extract → `./HandMouse`. Needs an X11 session (not Wayland);
+  if it complains about `libEGL`, run `sudo apt install libegl1 libgles2`. The tray icon needs a
+  desktop with a system tray / AppIndicator support.
 
 ## Run from source
 Python 3.9–3.13 and a webcam.

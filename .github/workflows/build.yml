@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     strategy:
@@ -19,37 +23,65 @@ jobs:
             name: HandMouse-Windows
           - os: macos-latest
             name: HandMouse-macOS
+          - os: macos-15-intel
+            name: HandMouse-macOS-Intel
+            experimental: true   # a failure here must not block the other downloads
           - os: ubuntu-22.04
             name: HandMouse-Linux
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental == true }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
       - name: Install
+        shell: bash
         run: |
           pip install -r requirements.txt pyinstaller
+          # mediapipe depends on opencv-contrib-python, which overwrites opencv-python's cv2/.
+          # Keep only the plain (smaller) build of the same version; it still has imshow.
+          V=$(python -c "import importlib.metadata as m; print(m.version('opencv-contrib-python'))") || V=
+          if [ -n "$V" ]; then
+            pip uninstall -y opencv-contrib-python opencv-python
+            pip install --no-deps "opencv-python==$V"
+          fi
+          python -c "import cv2, mediapipe; print('cv2', cv2.__version__, 'mediapipe', mediapipe.__version__)"
           python -c "import urllib.request; urllib.request.urlretrieve('https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task','hand_landmarker.task')"
       # pynput and pystray pick their platform backend at runtime, so PyInstaller can't see
-      # them. Without these the app can't move the mouse or show its tray icon.
+      # them (and on a CI runner with no display their hooks fail). Name them explicitly.
       - name: Platform backends
         shell: bash
         run: echo "HIDDEN=--hidden-import pynput._util.darwin --hidden-import pynput._util.darwin_vks --hidden-import pynput._util.win32 --hidden-import pynput._util.win32_vks --hidden-import pynput._util.xorg --hidden-import pynput._util.xorg_keysyms --hidden-import pynput._util.uinput --hidden-import pynput.mouse._darwin --hidden-import pynput.mouse._win32 --hidden-import pynput.mouse._xorg --hidden-import pynput.mouse._dummy --hidden-import pynput.keyboard._darwin --hidden-import pynput.keyboard._win32 --hidden-import pynput.keyboard._xorg --hidden-import pynput.keyboard._dummy --hidden-import pynput.keyboard._uinput --hidden-import pystray._win32 --hidden-import pystray._xorg --hidden-import pystray._darwin --hidden-import pystray._appindicator --hidden-import pystray._gtk --hidden-import pystray._dummy --hidden-import pystray._util" >> "$GITHUB_ENV"
-      - name: Build (Windows / Linux)
-        if: runner.os != 'macOS'
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
         shell: bash
         run: |
-          pyinstaller --onefile --name HandMouse --collect-all mediapipe $HIDDEN \
-            ${{ runner.os == 'Windows' && '--windowed' || '' }} \
-            --add-data "hand_landmarker.task${{ runner.os == 'Windows' && ';' || ':' }}." hand_mouse.py
+          pyinstaller --onefile --windowed --name HandMouse --collect-all mediapipe $HIDDEN \
+            --add-data "hand_landmarker.task;." hand_mouse.py
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          pyinstaller --onefile --strip --name HandMouse --collect-all mediapipe $HIDDEN \
+            --add-data "hand_landmarker.task:." hand_mouse.py
+      - name: Smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          # The app should get all the way to opening the camera (there is none on CI).
+          sudo apt-get install -y -q xvfb libegl1 libgles2 >/dev/null
+          timeout 60 xvfb-run -a ./dist/HandMouse --camera 9 > smoke.log 2>&1 || true
+          cat smoke.log | grep -v -E '^(W0000|I0000)' | tail -20
+          grep -q "Could not open camera" smoke.log
       - name: Build (macOS)
         if: runner.os == 'macOS'
         run: |
           pyinstaller --windowed --name HandMouse --collect-all mediapipe $HIDDEN \
+            --exclude-module jax --exclude-module jaxlib \
             --osx-bundle-identifier com.handmouse.app \
             --add-data "hand_landmarker.task:." hand_mouse.py
-          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Hand Mouse uses the camera to track your hand.'" dist/HandMouse.app/Contents/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Ghost Mouse uses the camera to track your hand.'" dist/HandMouse.app/Contents/Info.plist
           codesign --force --deep -s - dist/HandMouse.app
       - name: Package
         shell: bash
@@ -58,20 +90,24 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then 7z a ../${{ matrix.name }}.zip HandMouse.exe
           elif [ "$RUNNER_OS" = "macOS" ]; then ditto -c -k --keepParent HandMouse.app ../${{ matrix.name }}.zip
           else chmod +x HandMouse && tar czf ../${{ matrix.name }}.tar.gz HandMouse; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: ${{ matrix.name }}.*
 
   release:
     needs: build
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    concurrency:
+      group: release
+      cancel-in-progress: false
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: out
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: Ghost Mouse v1.0.${{ github.run_number }}
