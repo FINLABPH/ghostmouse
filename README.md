@@ -30,6 +30,8 @@ Open Ghost Mouse and its window appears:
 - **Camera view** with your hand drawn on it, and what it's doing right now
 - **Pause / Resume** (the camera turns off while paused)
 - **Which hand?** Right hand or Left hand
+- **Move with:** Whole hand, or **Index finger** (rest your wrist and steer with your fingertip:
+  the least arm movement)
 - **Cursor speed** and **Scroll speed** sliders
 - **Start when computer starts**
 - A gesture guide
@@ -48,14 +50,18 @@ On macOS, closing the window quits.
 | Thumb + middle pinch | Right click |
 | Peace sign (index + middle up) | Scroll like a joystick: tilt your hand a little up or down and hold. Further = faster |
 | Fist | Freeze the cursor so you can move your hand back to a comfy spot |
+| Hand at the left/right edge of the camera view | Cursor keeps gliding that way, e.g. onto your other monitor |
 
-Keep your hand low and relaxed: it doesn't need to point at the screen.
+Keep your hand low and relaxed: it doesn't need to point at the screen. Movement is measured
+relative to your hand's size, so it feels the same whether you sit close to the camera or far away.
+Works across all your monitors.
 
 ## Options
     --camera 1           use another webcam
     --speed 1.5          faster cursor (also in the tray menu)
     --scroll-speed 2     faster scrolling (also in the tray menu)
     --hand Left          track the left hand (also in the app window)
+    --pointer finger     move with the index finger (also in the app window)
     --minimized          start hidden in the tray
     --window             simple mode: camera window only, no app window
     --absolute           old mode: hand position maps straight to the screen

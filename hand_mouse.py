@@ -167,6 +167,33 @@ def screen_size():
         fatal(f"Could not read the screen size: {e}")
 
 
+def desktop_bounds(fallback_w, fallback_h):
+    """(x, y, width, height) of the area covered by ALL monitors, in the coordinates pynput
+    uses. A monitor left of / above the main one has negative coordinates."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            u = ctypes.windll.user32
+            # SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN
+            x, y, w, h = (u.GetSystemMetrics(i) for i in (76, 77, 78, 79))
+            if w > 0 and h > 0:
+                return x, y, w, h
+        elif sys.platform == "darwin":
+            import Quartz
+            err, ids, n = Quartz.CGGetActiveDisplayList(16, None, None)
+            rects = [Quartz.CGDisplayBounds(i) for i in (ids or [])[:n]]
+            if rects:
+                x0 = min(r.origin.x for r in rects)
+                y0 = min(r.origin.y for r in rects)
+                x1 = max(r.origin.x + r.size.width for r in rects)
+                y1 = max(r.origin.y + r.size.height for r in rects)
+                return int(x0), int(y0), int(x1 - x0), int(y1 - y0)
+        # X11: the screen already spans every monitor.
+    except Exception:  # noqa: BLE001 - fall back to the main screen
+        pass
+    return 0, 0, fallback_w, fallback_h
+
+
 def check_macos_accessibility():
     """Without Accessibility permission macOS silently ignores synthetic mouse events."""
     if sys.platform != "darwin":
@@ -240,9 +267,22 @@ class GestureMouse:
     SCROLL_DEADZONE = 0.035  # fraction of frame height you can drift without scrolling
     SCROLL_MAX = 30.0        # notches per second at full tilt (times scroll_speed)
 
-    def __init__(self, screen_w, screen_h, margin=0.18, scroll_speed=1.0, speed=1.0, mode="relative"):
+    # Relative movement
+    BASE_GAIN = 1.6     # cursor pixels per "screen pixel" of hand motion when moving slowly
+    MAX_GAIN = 6.0      # ...and when flicking fast
+    REF_PALM = 0.18     # typical palm length (wrist to middle knuckle) as a fraction of the frame
+    PRE_PINCH = 0.5     # finger mode: hold the cursor once the thumb comes this close (pinch units)
+    EDGE = 0.10         # hand this close to the camera's edge keeps the cursor gliding that way
+    GLIDE = 1.2         # glide speed at the very edge, in main-screen widths per second
+
+    def __init__(self, screen_w, screen_h, margin=0.18, scroll_speed=1.0, speed=1.0, mode="relative",
+                 bounds=None, pointer="hand"):
         self.mouse = Controller()
-        self.sw, self.sh = screen_w, screen_h
+        self.sw, self.sh = screen_w, screen_h   # main screen: sets the feel of the movement
+        # area the cursor may go: all monitors (x, y, w, h); a left/upper monitor is negative
+        self.bx, self.by, self.bw, self.bh = bounds or (0, 0, screen_w, screen_h)
+        self.pointer = pointer  # "hand" = follow the knuckles, "finger" = follow the index tip
+        self.palm = None        # smoothed palm length, so distance from the camera doesn't matter
         self.margin = min(max(margin, 0.0), 0.45)
         self.scroll_speed = scroll_speed
         self.speed = speed    # cursor speed multiplier (relative mode)
@@ -252,6 +292,8 @@ class GestureMouse:
         self.prev_h = None         # previous filtered hand position (relative mode)
         self.scroll_acc = 0.0
         self.last_t = None
+        self.released_at = -1.0
+        self.gliding = False
         self.aspect = 1.0  # camera width / height, so distances aren't squashed sideways
         self.fx, self.fy = OneEuro(), OneEuro()
         self.left_down = False
@@ -294,7 +336,7 @@ class GestureMouse:
         # so you can reach the edges without your hand leaving the frame.
         nx = min(max((x - m) / (1 - 2 * m), 0.0), 1.0)
         ny = min(max((y - m) / (1 - 2 * m), 0.0), 1.0)
-        return nx * (self.sw - 1), ny * (self.sh - 1)
+        return self.bx + nx * (self.bw - 1), self.by + ny * (self.bh - 1)
 
     def _release_left(self):
         if self.left_down:
@@ -393,6 +435,7 @@ class GestureMouse:
             self.left_since = now
         elif self.left_down and pinch_l > self.PINCH_OFF:
             self._release_left()
+            self.released_at = now
 
         # --- right click (thumb + middle), only when not left-pinching. The thumb must be
         # clearly nearer the middle tip than the index tip for a couple of frames, so closing
@@ -411,9 +454,22 @@ class GestureMouse:
 
         # --- cursor movement
         frozen = self.left_down and now - self.left_since < self.CLICK_FREEZE
-        hold = frozen or self.right_pinched or self.right_count > 0
+        # also hold briefly after letting go, so the fingers springing open don't nudge the
+        # cursor (and a double-click lands on the same spot)
+        just_released = now - self.released_at < self.CLICK_FREEZE
+        hold = frozen or just_released or self.right_pinched or self.right_count > 0
+        if self.pointer == "finger":
+            px, py = lm[INDEX_TIP].x, lm[INDEX_TIP].y
+            # the index tip moves as the thumb comes in to click: stop before that
+            if not self.left_down and min(pinch_l, pinch_r) < self.PRE_PINCH:
+                hold = True
+        else:
+            px, py = ax, ay
+        # palm length (smoothed): movement is measured in palms, so sitting further from the
+        # camera (smaller hand in the picture) doesn't mean moving more
+        self.palm = size if self.palm is None else 0.9 * self.palm + 0.1 * size
         if self.mode == "relative":
-            self._move_relative(ax, ay, now, dt, hold)
+            self._move_relative(px, py, now, dt, hold)
         else:
             self._move_absolute(ax, ay, now, hold)
 
@@ -438,7 +494,8 @@ class GestureMouse:
     def _move_relative(self, ax, ay, now, dt, hold):
         """Trackpad-like: the cursor moves by how much the hand moves, with acceleration.
         Slow, small movements are precise; a quick flick crosses the screen. The hand can
-        stay low and relaxed anywhere in view."""
+        stay low and relaxed anywhere in view. Holding it at the edge of the camera's view
+        keeps the cursor gliding that way (e.g. onto another monitor)."""
         # Filter in a pixel-like scale so the One Euro settings behave as in absolute mode.
         hx, hy = self.fx(ax * self.sw, now), self.fy(ay * self.sh, now)
         if self.prev_h is None or self.resume:
@@ -451,12 +508,25 @@ class GestureMouse:
         if hold:
             return
         self._sync_cursor()
-        # hand speed in screen-widths per second -> gain between 1x (slow) and 5x (fast)
+        # Sitting further away makes the hand (and its movements) smaller in the picture:
+        # scale up to match, within reason.
+        scale = min(max(self.REF_PALM / (self.palm or self.REF_PALM), 0.6), 3.0)
+        dx, dy = dx * scale, dy * scale
+        # hand speed in screen-widths per second -> gain from BASE_GAIN (slow) to MAX_GAIN (fast)
         v = math.hypot(dx / self.sw, dy / self.sh) / dt
         t = min(max((v - 0.15) / 1.2, 0.0), 1.0)
-        gain = self.speed * (1.0 + 4.0 * t * t * (3 - 2 * t))
-        self.cx = min(max(self.cx + dx * gain, 0), self.sw - 1)
-        self.cy = min(max(self.cy + dy * gain, 0), self.sh - 1)
+        gain = self.speed * (self.BASE_GAIN + (self.MAX_GAIN - self.BASE_GAIN) * t * t * (3 - 2 * t))
+        # Edge glide, left/right only (a relaxed, low hand often sits near the bottom edge,
+        # which must not drag the cursor down).
+        e, gx = self.EDGE, 0.0
+        if ax < e:
+            gx = -(e - ax) / e
+        elif ax > 1 - e:
+            gx = (ax - (1 - e)) / e
+        self.gliding = gx != 0.0
+        glide = self.GLIDE * self.speed * self.sw * dt
+        self.cx = min(max(self.cx + dx * gain + gx * glide, self.bx), self.bx + self.bw - 1)
+        self.cy = min(max(self.cy + dy * gain, self.by), self.by + self.bh - 1)
         pos = (int(round(self.cx)), int(round(self.cy)))
         if pos != self.last_set:
             self.mouse.position = pos
@@ -471,8 +541,8 @@ class GestureMouse:
             except Exception:
                 pass
             self.resume = False
-        sx = min(max(sx + self.offx, 0), self.sw - 1)
-        sy = min(max(sy + self.offy, 0), self.sh - 1)
+        sx = min(max(sx + self.offx, self.bx), self.bx + self.bw - 1)
+        sy = min(max(sy + self.offy, self.by), self.by + self.bh - 1)
         sx, sy = self.fx(sx, now), self.fy(sy, now)
         if not hold:
             self.mouse.position = (int(sx), int(sy))
@@ -482,8 +552,15 @@ class GestureMouse:
 CONNECTIONS = [(c.start, c.end) for c in vision.HandLandmarksConnections.HAND_CONNECTIONS]
 
 
-def draw(frame, lm, state, paused, margin, fps, scroll_ref=None, deadzone=0.0, label=True):
+def draw(frame, lm, state, paused, margin, fps, scroll_ref=None, deadzone=0.0, label=True,
+         edge=0.0, gliding=False):
     h, w = frame.shape[:2]
+    if edge:  # relative mode: side zones where the cursor keeps gliding (e.g. to another monitor)
+        overlay = frame.copy()
+        col = (255, 108, 124) if gliding else (120, 90, 90)
+        cv2.rectangle(overlay, (0, 0), (int(edge * w), h), col, -1)
+        cv2.rectangle(overlay, (int((1 - edge) * w), 0), (w, h), col, -1)
+        cv2.addWeighted(overlay, 0.35 if gliding else 0.18, frame, 0.65 if gliding else 0.82, 0, frame)
     if margin is not None:  # absolute mode: the box that maps to the whole screen
         cv2.rectangle(frame, (int(margin * w), int(margin * h)),
                       (int((1 - margin) * w), int((1 - margin) * h)), (90, 90, 90), 1)
@@ -773,7 +850,8 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
             if state.publish:  # picture for the app window
                 view = frame.copy()
                 draw(view, lm, gm.state, False, None, fps,
-                     gm.scroll_ref if gm.state == "scroll" else None, gm.SCROLL_DEADZONE, label=False)
+                     gm.scroll_ref if gm.state == "scroll" else None, gm.SCROLL_DEADZONE, label=False,
+                     edge=gm.EDGE if gm.mode == "relative" else 0.0, gliding=gm.gliding)
                 view = cv2.resize(view, (400, int(400 * h / w)), interpolation=cv2.INTER_AREA)
                 state.frame = cv2.cvtColor(view, cv2.COLOR_BGR2RGB)
 
@@ -870,6 +948,11 @@ def make_tray(state, gm, post):
             Item("Pause  (Ctrl+Alt+H)", lambda i, it: post("pause"),
                  checked=lambda it: state.paused),
             Item("Hand", Menu(set_hand("Right"), set_hand("Left"))),
+            Item("Move with", Menu(
+                Item("Whole hand", lambda i, it: post("pointer", "hand"),
+                     checked=lambda it: gm.pointer == "hand", radio=True),
+                Item("Index finger", lambda i, it: post("pointer", "finger"),
+                     checked=lambda it: gm.pointer == "finger", radio=True))),
             Item("Cursor speed", Menu(*[speed_item(n, SPEEDS, "speed") for n in SPEEDS])),
             Item("Scroll speed", Menu(*[speed_item(n, SCROLL_SPEEDS, "scroll_speed") for n in SCROLL_SPEEDS])),
             Item("Start when computer starts", toggle_autostart, checked=lambda it: autostart_enabled()),
@@ -885,6 +968,7 @@ GESTURES = [
     ("Thumb + middle pinch", "Right click."),
     ("Peace sign, tilt + hold", "Scroll. Tilt up or down and hold; further = faster."),
     ("Fist", "Freeze the cursor so you can move your hand back."),
+    ("Hand at the side edge", "Cursor keeps gliding that way, e.g. to your other monitor."),
 ]
 
 STATUS_TEXT = {
@@ -997,6 +1081,18 @@ class ControlPanel:
             self.hand_btns[name] = b
         self._show_hand()
 
+        ttk.Label(side, text="Move with", style="Section.TLabel").pack(anchor="w")
+        ptr_row = ttk.Frame(side, style="Panel.TFrame")
+        ptr_row.pack(anchor="w", pady=(6, 2))
+        self.ptr_btns = {}
+        for key, label in (("hand", "Whole hand"), ("finger", "Index finger")):
+            b = ttk.Button(ptr_row, text=label, command=lambda k=key: self.set_pointer(k))
+            b.pack(side="left", padx=(0, 8))
+            self.ptr_btns[key] = b
+        self.ptr_hint = ttk.Label(side, text="", style="Muted.TLabel", wraplength=300, justify="left")
+        self.ptr_hint.pack(anchor="w", pady=(0, 12))
+        self._show_pointer()
+
         self.speed_var = tk.DoubleVar(value=self.gm.speed)
         self.scroll_var = tk.DoubleVar(value=self.gm.scroll_speed)
         self._slider(side, "Cursor speed", self.speed_var, 0.4, 2.5, "speed")
@@ -1059,6 +1155,23 @@ class ControlPanel:
         self._show_hand()
         save_settings(hand=name)
         self.update_tray()
+
+    def set_pointer(self, key):
+        if key not in ("hand", "finger"):
+            return
+        self.gm.pointer = key
+        self.gm.release_all()
+        save_settings(pointer=key)
+        self._show_pointer()
+        self.update_tray()
+
+    def _show_pointer(self):
+        for key, b in self.ptr_btns.items():
+            b.configure(style="Accent.TButton" if self.gm.pointer == key else "TButton")
+        self.ptr_hint.configure(text=(
+            "Rest your wrist and steer with your fingertip. Least arm movement."
+            if self.gm.pointer == "finger" else
+            "Move your whole hand, like a trackpad."))
 
     def _show_hand(self):
         for name, b in self.hand_btns.items():
@@ -1135,6 +1248,8 @@ class ControlPanel:
                     self.toggle_pause()
                 elif kind == "hand":
                     self.set_hand(arg)
+                elif kind == "pointer":
+                    self.set_pointer(arg)
                 elif kind in ("speed", "scroll_speed"):
                     setattr(self.gm, kind, arg)
                     (self.speed_var if kind == "speed" else self.scroll_var).set(arg)
@@ -1199,6 +1314,8 @@ def main():
                     help="--absolute mode: unused border of the camera view, 0-0.4")
     ap.add_argument("--speed", type=float, help="cursor speed multiplier (default: app setting, 1.0)")
     ap.add_argument("--scroll-speed", type=float, help="scroll speed multiplier (default: app setting, 1.0)")
+    ap.add_argument("--pointer", choices=["hand", "finger"],
+                    help="move with the whole hand or just the index finger (default: app setting, hand)")
     ap.add_argument("--absolute", action="store_true",
                     help="hand position maps straight to the screen (needs bigger arm movements)")
     ap.add_argument("--minimized", action="store_true", help="start hidden in the tray (used at login)")
@@ -1232,7 +1349,9 @@ def main():
     scroll = (args.scroll_speed if args.scroll_speed is not None
               else setting_number(cfg.get("scroll_speed"), SCROLL_SPEEDS))
     hand = args.hand or (cfg.get("hand") if cfg.get("hand") in ("Right", "Left") else "Right")
-    gm = GestureMouse(sw, sh, args.margin, scroll, speed, "absolute" if args.absolute else "relative")
+    pointer = args.pointer or (cfg.get("pointer") if cfg.get("pointer") in ("hand", "finger") else "hand")
+    gm = GestureMouse(sw, sh, args.margin, scroll, speed, "absolute" if args.absolute else "relative",
+                      bounds=desktop_bounds(sw, sh), pointer=pointer)
     check_macos_accessibility()
 
     # macOS shows the camera-permission prompt on first use; keep retrying while it's open.
