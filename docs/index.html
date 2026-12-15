@@ -4,23 +4,33 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ghost Mouse: your hand is the mouse</title>
+<meta name="theme-color" content="#0d0e14">
+<meta name="color-scheme" content="dark">
 <meta name="description" content="Control your computer's mouse with your hand and a webcam. Free for Windows, macOS and Linux.">
+<meta property="og:title" content="Ghost Mouse: your hand is the mouse">
+<meta property="og:description" content="Control your computer's mouse with your hand and a webcam. Free for Windows, macOS and Linux.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://finlabph.github.io/ghostmouse/">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M7 3l17 11-8 1.5 4.5 9-3.5 1.8-4.5-9L7 23z' fill='%237c6cff'/></svg>">
 <style>
   :root {
     --bg: #0d0e14; --panel: #161823; --panel2: #1d2030; --line: #2a2e42;
     --text: #e9eaf2; --muted: #9a9fb8; --accent: #7c6cff; --accent2: #36d6b5;
     --radius: 14px;
+    color-scheme: dark;
   }
   * { box-sizing: border-box; }
-  html { scroll-behavior: smooth; }
+  @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: 0s !important; } }
+  [id] { scroll-margin-top: 72px; }
+  :focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
   body { margin: 0; background: var(--bg); color: var(--text);
     font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
   a { color: inherit; }
   .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
 
   nav { position: sticky; top: 0; z-index: 10; background: rgba(13,14,20,.85);
-    backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
   nav .wrap { display: flex; align-items: center; gap: 28px; height: 60px; }
   .logo { display: flex; align-items: center; gap: 10px; font-weight: 700; text-decoration: none; }
   nav .links { margin-left: auto; display: flex; gap: 22px; font-size: 15px; }
@@ -36,9 +46,10 @@
   .btn { display: inline-flex; align-items: center; gap: 10px; padding: 14px 24px; border-radius: 12px;
     font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; border: 1px solid var(--line);
     background: var(--panel2); color: var(--text); transition: transform .1s, background .15s; }
-  .btn:hover { background: #262a3d; }
+  .btn:hover, .btn.hover { background: #262a3d; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.primary:hover { background: #6b5bf0; }
+  .btn.primary:hover, .btn.primary.hover { background: #6b5bf0; }
+  .btn:disabled { opacity: .6; cursor: progress; }
   .btn.pressed, .btn:active { transform: scale(.96); }
   .small { font-size: 14px; color: var(--muted); }
 
@@ -53,7 +64,9 @@
   .playground { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
   .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
   .tile { aspect-ratio: 1; border-radius: 10px; background: var(--panel2); border: 1px solid var(--line);
-    display: grid; place-items: center; font-size: 26px; cursor: pointer; transition: background .2s, transform .1s; user-select: none; }
+    display: grid; place-items: center; font: inherit; font-size: 26px; color: inherit; padding: 0; cursor: pointer;
+    transition: background .2s, transform .1s; user-select: none; -webkit-user-select: none; }
+  .tile:hover, .tile.hover { border-color: var(--accent); }
   .tile.on { background: var(--accent); border-color: var(--accent); }
   .tile.pressed { transform: scale(.92); }
   .scrollbox { height: 296px; overflow-y: auto; border-radius: 10px; background: var(--panel2); border: 1px solid var(--line); }
@@ -61,18 +74,20 @@
   .dragzone { position: relative; height: 180px; border-radius: 10px; background:
     repeating-linear-gradient(45deg, var(--panel2) 0 12px, #1a1d2b 12px 24px); border: 1px solid var(--line); overflow: hidden; }
   .draggable { position: absolute; left: 20px; top: 20px; width: 110px; padding: 14px; border-radius: 10px;
-    background: var(--accent2); color: #062b23; font-weight: 700; text-align: center; cursor: grab; user-select: none; touch-action: none; }
+    background: var(--accent2); color: #062b23; font-weight: 700; text-align: center; cursor: grab; user-select: none; -webkit-user-select: none; touch-action: none; }
   .draggable.dragging { box-shadow: 0 10px 30px rgba(0,0,0,.5); cursor: grabbing; }
+  .rctarget.hover { border-color: var(--accent); color: var(--text); }
   .rctarget { height: 180px; border-radius: 10px; border: 1px dashed var(--line); display: grid; place-items: center;
     color: var(--muted); font-size: 14px; position: relative; text-align: center; padding: 10px; }
   .menu { position: fixed; z-index: 60; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px;
     padding: 6px; min-width: 160px; box-shadow: 0 10px 30px rgba(0,0,0,.5); display: none; }
-  .menu div { padding: 8px 12px; border-radius: 6px; font-size: 14px; cursor: pointer; }
-  .menu div:hover, .menu div.hover { background: var(--accent); }
+  .menu [role=menuitem] { padding: 8px 12px; border-radius: 6px; font-size: 14px; cursor: pointer; }
+  .menu [role=menuitem]:hover, .menu [role=menuitem].hover, .menu [role=menuitem]:focus { background: var(--accent); outline: none; }
 
   .cam { position: relative; aspect-ratio: 4/3; border-radius: 10px; overflow: hidden; background: #000; }
   .cam video, .cam canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
   .cam video { transform: scaleX(-1); }
+  .cam .placeholder.over { background: rgba(0,0,0,.55); color: var(--text); }
   .cam .placeholder { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 14px; text-align: center; padding: 20px; }
   .status { display: flex; justify-content: space-between; align-items: center; margin: 12px 0; font-size: 14px; }
   .pill { padding: 4px 10px; border-radius: 99px; background: var(--panel2); border: 1px solid var(--line); }
@@ -89,6 +104,7 @@
   #hcursor { position: fixed; left: 0; top: 0; z-index: 100; width: 28px; height: 28px; margin: -14px 0 0 -14px;
     border-radius: 50%; border: 3px solid var(--accent2); background: rgba(54,214,181,.18); pointer-events: none;
     display: none; transition: width .1s, height .1s, margin .1s, background .1s; }
+  #hcursor.idle { opacity: .4; }
   #hcursor.down { width: 18px; height: 18px; margin: -9px 0 0 -9px; background: var(--accent2); }
   #hcursor.clutch { border-color: #f5a524; background: rgba(245,165,36,.2); }
   #hcursor.scroll { border-radius: 8px; border-color: var(--accent); }
@@ -104,6 +120,8 @@
   .dl h3 { font-size: 20px; display: flex; align-items: center; gap: 10px; }
   .dl ol { margin: 0; padding-left: 20px; color: var(--muted); font-size: 14px; flex: 1; }
   .dl .btn { justify-content: center; }
+  .hero .note { margin: 18px auto 0; max-width: 520px; padding: 12px 16px; border-radius: 12px; border: 1px solid var(--line);
+    background: var(--panel); color: var(--muted); font-size: 15px; line-height: 1.5; }
   .tag { font-size: 12px; padding: 2px 8px; border-radius: 99px; background: var(--accent); color: #fff; font-weight: 600; }
 
   .features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
@@ -113,7 +131,17 @@
 
   @media (max-width: 900px) {
     .demo, .dl, .features, .playground { grid-template-columns: 1fr; }
+    .demo > .card { order: -1; } /* camera controls first on narrow screens */
     nav .links a.hide-sm { display: none; }
+  }
+  @media (max-width: 520px) {
+    .wrap { padding: 0 18px; }
+    nav .wrap { gap: 16px; }
+    nav .links { gap: 16px; }
+    .hero { padding: 64px 0 52px; }
+    .hero p { font-size: 18px; }
+    section { padding: 56px 0; }
+    section h2 { font-size: 28px; }
   }
 </style>
 </head>
@@ -121,7 +149,7 @@
 
 <nav>
   <div class="wrap">
-    <a class="logo" href="#"><svg width="22" height="22" viewBox="0 0 32 32"><path d="M7 3l17 11-8 1.5 4.5 9-3.5 1.8-4.5-9L7 23z" fill="#7c6cff"/></svg>Ghost Mouse</a>
+    <a class="logo" href="#"><svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 3l17 11-8 1.5 4.5 9-3.5 1.8-4.5-9L7 23z" fill="#7c6cff"/></svg>Ghost Mouse</a>
     <div class="links">
       <a href="#try">Try it</a>
       <a href="#download">Download</a>
@@ -130,6 +158,7 @@
   </div>
 </nav>
 
+<main>
 <header class="hero">
   <div class="wrap">
     <h1>Your hand is<br><span>the mouse.</span></h1>
@@ -139,6 +168,7 @@
       <a class="btn" href="#try">Try it in your browser</a>
     </div>
     <p class="small" style="margin-top:18px">Free · Windows, macOS, Linux · Runs fully on your computer</p>
+    <p class="note" id="mobileNote" hidden>Ghost Mouse is a desktop app for Windows, macOS and Linux. Open this page on your computer to download it. You can still try the demo below.</p>
   </div>
 </header>
 
@@ -159,18 +189,18 @@
         </div>
         <div class="card">
           <h3>Drag: pinch and hold</h3>
-          <div class="dragzone" id="dragzone"><div class="draggable" id="draggable">Drag me</div></div>
+          <div class="dragzone" id="dragzone"><div class="draggable" id="draggable" tabindex="0" aria-label="Drag me (arrow keys move it)">Drag me</div></div>
         </div>
         <div class="card">
           <h3>Right click: pinch thumb + middle</h3>
-          <div class="rctarget" id="rctarget">Right-click here</div>
+          <div class="rctarget" id="rctarget" tabindex="0" aria-haspopup="menu">Right-click here</div>
         </div>
       </div>
 
       <div class="card">
         <div class="cam">
-          <video id="video" playsinline muted></video>
-          <canvas id="overlay"></canvas>
+          <video id="video" playsinline muted aria-label="Your camera, mirrored"></video>
+          <canvas id="overlay" aria-hidden="true"></canvas>
           <div class="placeholder" id="placeholder">Camera is off.<br>Video never leaves your computer.</div>
         </div>
         <div class="status">
@@ -178,8 +208,8 @@
           <span class="small" id="fps"></span>
         </div>
         <div class="controls">
-          <button class="btn primary" id="startBtn">Start camera</button>
-          <button class="btn" id="swapBtn" title="Use this if it follows the wrong hand">Switch hand</button>
+          <button type="button" class="btn primary" id="startBtn">Start camera</button>
+          <button type="button" class="btn" id="swapBtn" title="Use this if it follows the wrong hand">Switch hand</button>
         </div>
         <ul class="legend" id="legend">
           <li data-s="move"><b>Open hand</b><span>move</span></li>
@@ -230,7 +260,7 @@
   </div>
 </section>
 
-<section>
+<section aria-label="Features">
   <div class="wrap">
     <div class="features">
       <div class="card"><h3>Private</h3><p>Hand tracking runs on your own computer. Your camera feed is never uploaded anywhere.</p></div>
@@ -239,6 +269,7 @@
     </div>
   </div>
 </section>
+</main>
 
 <footer>
   <div class="wrap">
@@ -247,9 +278,9 @@
   </div>
 </footer>
 
-<div id="hcursor"></div>
-<div class="menu" id="menu"><div>Copy</div><div>Paste</div><div>Rename</div></div>
-<div class="toast" id="toast"></div>
+<div id="hcursor" aria-hidden="true"></div>
+<div class="menu" id="menu" role="menu" aria-label="Demo menu"><div role="menuitem" tabindex="-1">Copy</div><div role="menuitem" tabindex="-1">Paste</div><div role="menuitem" tabindex="-1">Rename</div></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script type="module" src="app.js"></script>
 </body>
