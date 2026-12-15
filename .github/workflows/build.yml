@@ -31,16 +31,22 @@ jobs:
         run: |
           pip install -r requirements.txt pyinstaller
           python -c "import urllib.request; urllib.request.urlretrieve('https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task','hand_landmarker.task')"
+      # pynput and pystray pick their platform backend at runtime, so PyInstaller can't see
+      # them. Without these the app can't move the mouse or show its tray icon.
+      - name: Platform backends
+        shell: bash
+        run: echo "HIDDEN=--hidden-import pynput._util.darwin --hidden-import pynput._util.darwin_vks --hidden-import pynput._util.win32 --hidden-import pynput._util.win32_vks --hidden-import pynput._util.xorg --hidden-import pynput._util.xorg_keysyms --hidden-import pynput._util.uinput --hidden-import pynput.mouse._darwin --hidden-import pynput.mouse._win32 --hidden-import pynput.mouse._xorg --hidden-import pynput.mouse._dummy --hidden-import pynput.keyboard._darwin --hidden-import pynput.keyboard._win32 --hidden-import pynput.keyboard._xorg --hidden-import pynput.keyboard._dummy --hidden-import pynput.keyboard._uinput --hidden-import pystray._win32 --hidden-import pystray._xorg --hidden-import pystray._darwin --hidden-import pystray._appindicator --hidden-import pystray._gtk --hidden-import pystray._dummy --hidden-import pystray._util" >> "$GITHUB_ENV"
       - name: Build (Windows / Linux)
         if: runner.os != 'macOS'
         shell: bash
         run: |
-          pyinstaller --onefile --name HandMouse --collect-all mediapipe \
+          pyinstaller --onefile --name HandMouse --collect-all mediapipe $HIDDEN \
+            ${{ runner.os == 'Windows' && '--windowed' || '' }} \
             --add-data "hand_landmarker.task${{ runner.os == 'Windows' && ';' || ':' }}." hand_mouse.py
       - name: Build (macOS)
         if: runner.os == 'macOS'
         run: |
-          pyinstaller --windowed --name HandMouse --collect-all mediapipe \
+          pyinstaller --windowed --name HandMouse --collect-all mediapipe $HIDDEN \
             --osx-bundle-identifier com.handmouse.app \
             --add-data "hand_landmarker.task:." hand_mouse.py
           /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Hand Mouse uses the camera to track your hand.'" dist/HandMouse.app/Contents/Info.plist

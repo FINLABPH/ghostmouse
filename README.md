@@ -21,23 +21,37 @@ Python 3.9–3.13 and a webcam.
 
 The hand model (~8 MB) downloads automatically on first run.
 
+## Using it
+On Windows and Linux, Ghost Mouse runs in the background with an icon near the clock.
+Right-click the icon to:
+- **Pause** hand control (the camera turns off while paused)
+- **Show camera**, to see what it sees
+- Set **Cursor speed** and **Scroll speed** (Slow / Normal / Fast, remembered)
+- Turn on **Start when computer starts**
+- **Quit**
+
+**Ctrl+Alt+H** pauses and resumes from anywhere.
+On macOS it runs with a camera window: **p** pauses, **q** quits.
+
 ## Gestures (right hand, palm toward the camera)
 | Gesture | Action |
 |---|---|
-| Open hand, move it | Move cursor |
+| Open hand, move it | Move the cursor like a trackpad: slow small moves are precise, a quick flick crosses the screen |
 | Thumb + index pinch | Left click; hold to drag; pinch twice fast to double-click |
 | Thumb + middle pinch | Right click |
-| Index + middle up (peace sign) | Scroll: move hand up/down |
-| Fist | Clutch: cursor freezes so you can re-center your hand |
+| Peace sign (index + middle up) | Scroll like a joystick: tilt your hand a little up or down and hold. Further = faster |
+| Fist | Freeze the cursor so you can move your hand back to a comfy spot |
 
-In the preview window: **p** pauses/resumes, **q** or **Esc** quits.
+Keep your hand low and relaxed: it doesn't need to point at the screen.
 
 ## Options
-    --camera 1          use another webcam
-    --margin 0.25       bigger = less hand movement needed to reach screen edges
-    --scroll-speed 40   faster scrolling
-    --hand Left         track the left hand instead
-    --no-preview        hide the camera window (Ctrl+C to quit)
+    --camera 1           use another webcam
+    --speed 1.5          faster cursor (also in the tray menu)
+    --scroll-speed 2     faster scrolling (also in the tray menu)
+    --hand Left          track the left hand instead
+    --window             use a camera window instead of the tray icon
+    --absolute           old mode: hand position maps straight to the screen
+    --autostart on|off   start at login, then exit
 
 ## OS notes
 - **macOS**: allow Camera and Accessibility for your terminal (System Settings → Privacy & Security).
