@@ -183,8 +183,9 @@ check("normal moving/clicking: no scrolls, exactly 2 left presses, 1 right click
 
 # guide text mentions the new things
 txt = " ".join(a + " " + b for a, b in hm.GESTURES)
-check("gesture guide mentions double-click, sideways scroll, Ctrl/Cmd + pinch",
-      "double-click" in txt and "sideways" in txt and "+ pinch: link in a new tab" in txt)
+readme = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "README.md")).read()
+check("guide mentions sideways scroll; README covers double-click and key combos",
+      "sideways" in txt and "double-click" in readme and "new tab" in readme)
 
 print("ALL OK" if all(R) else "SOME FAILED")
 sys.exit(0 if all(R) else 1)

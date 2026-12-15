@@ -1451,13 +1451,11 @@ GESTURES_TRIGGER = [
 
 GESTURES = [
     ("Open hand, move it", "Move. Flick to go far."),
-    ("Thumb + index pinch", "Click; twice = double. Hold to drag."),
+    ("Thumb + index pinch", "Left click. Hold to drag."),
     ("Thumb + middle pinch", "Right click."),
     ("Peace sign, tilt + hold", "Scroll up / down / sideways."),
     ("Fist", "Freeze, move hand back."),
     ("Hand at the side edge", "Glide on (other monitor)."),
-    ("Other hand on keys", "Cmd + pinch: new tab." if sys.platform == "darwin" else
-     "Ctrl + pinch: new tab. Ctrl + scroll: zoom."),
 ]
 
 TOUR = {  # first-run quick tour: the essentials, before calibrating
