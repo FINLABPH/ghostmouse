@@ -434,6 +434,18 @@ class GestureMouse:
     def _dist(self, a, b):
         return math.hypot((a.x - b.x) * self.aspect, a.y - b.y)
 
+    def measure(self, lm):
+        """Raw hand measurements in the units the gestures use (palm lengths), for calibration."""
+        d = self._dist
+        size = d(lm[WRIST], lm[MIDDLE_MCP]) or 1e-6
+        fingers = sum(d(lm[tip], lm[WRIST]) > d(lm[pip], lm[WRIST]) * 1.1 for tip, pip in
+                      ((INDEX_TIP, INDEX_PIP), (MIDDLE_TIP, MIDDLE_PIP), (RING_TIP, RING_PIP),
+                       (PINKY_TIP, PINKY_PIP)))
+        return {"palm": size, "fingers": fingers,
+                "pinch_l": d(lm[THUMB_TIP], lm[INDEX_TIP]) / size,
+                "pinch_r": d(lm[THUMB_TIP], lm[MIDDLE_TIP]) / size,
+                "thumb": min(d(lm[THUMB_TIP], lm[INDEX_PIP]), d(lm[THUMB_TIP], lm[INDEX_MCP])) / size}
+
     def _to_screen(self, x, y):
         m = self.margin
         # A smaller box in the middle of the camera view maps to the whole screen,
@@ -884,6 +896,204 @@ def save_settings(**changes):
         print(f"Could not save settings: {e}", file=sys.stderr)
 
 
+# ---------------------------------------------------------------- calibration
+# Per-user thresholds that override GestureMouse's class defaults, with the range a saved
+# value must be in to be used (a hand-edited settings file can't make clicking impossible).
+CAL_LIMITS = {"PINCH_ON": (0.12, 0.5), "PINCH_OFF": (0.18, 0.7), "PRE_PINCH": (0.2, 0.8),
+              "TRIG_ON": (0.12, 0.5), "TRIG_OFF": (0.16, 0.7)}
+
+
+def _pct(xs, q):
+    s = sorted(xs)
+    return s[min(int(q * (len(s) - 1) + 0.5), len(s) - 1)]
+
+
+def _clamp(v, lo, hi):
+    return min(max(v, lo), hi)
+
+
+def derive_thresholds(meas):
+    """Per-user gesture thresholds from calibration measurements, in palm lengths like
+    GestureMouse uses. meas: "open" = measure dicts of the relaxed open hand; "pinch_l" /
+    "pinch_r" = the closest the thumb got to the index / middle tip in each pinch;
+    "thumb_up" = thumb-to-index-base distances with the finger-gun thumb up; "thumb_down" =
+    the closest reached in each trigger press. Returns (thresholds, problems): a gesture whose
+    closed and open readings are too alike to separate safely is left at the defaults."""
+    cal, problems = {}, []
+    opn = meas.get("open") or []
+    if opn:
+        cal["palm"] = round(_pct([m["palm"] for m in opn], 0.5), 4)
+    closed = list(meas.get("pinch_l") or []) + list(meas.get("pinch_r") or [])
+    if opn and closed:
+        relaxed = _pct([min(m["pinch_l"], m["pinch_r"]) for m in opn], 0.2)  # a low-ish open reading
+        tight = _pct(closed, 0.8)  # (nearly) the loosest pinch must still click; one sloppy one is ignored
+        gap = relaxed - tight
+        # click a margin above the user's pinch (allowing for tracking jitter; never below 0.2:
+        # hard to hit, never above 0.45: a half-closed hand mustn't click), release further
+        # out but well inside the relaxed open hand, so moving around never holds the button.
+        on = _clamp(tight + _clamp(0.2 * gap, 0.12, 0.2), 0.2, 0.45)
+        off = min(_clamp(on + _clamp(0.12 * gap, 0.08, 0.15), on + 0.06, 0.65), relaxed - 0.10)
+        # finger mode stops the cursor as the thumb approaches: between click and open hand
+        pre = max(min(on + 0.3 * (relaxed - on), 0.75, relaxed - 0.12), on + 0.05)
+        if tight > on - 0.03 or off < on + 0.05:
+            problems.append("pinch")
+        else:
+            cal.update(PINCH_ON=round(on, 3), PINCH_OFF=round(off, 3), PRE_PINCH=round(pre, 3))
+    ups, downs = meas.get("thumb_up") or [], meas.get("thumb_down") or []
+    if ups and downs:
+        up, down = _pct(ups, 0.2), _pct(downs, 0.8)
+        gap = up - down
+        on = _clamp(down + max(0.07, 0.3 * gap), 0.2, 0.45)
+        off = min(_clamp(on + max(0.06, 0.15 * gap), on + 0.05, 0.65), up - 0.05)
+        if down > on - 0.03 or off < on + 0.04:
+            problems.append("trigger")
+        else:
+            cal.update(TRIG_ON=round(on, 3), TRIG_OFF=round(off, 3))
+    return cal, problems
+
+
+def apply_calibration(gm, cal):
+    """Set saved per-user thresholds on the GestureMouse instance (overriding the class
+    defaults). cal=None (or nothing valid) goes back to the defaults."""
+    for k in CAL_LIMITS:
+        gm.__dict__.pop(k, None)
+    if not isinstance(cal, dict):
+        return
+    vals = {k: float(v) for k, v in cal.items() if k in CAL_LIMITS and isinstance(v, (int, float))
+            and not isinstance(v, bool) and CAL_LIMITS[k][0] <= v <= CAL_LIMITS[k][1]}
+    for on, off in (("PINCH_ON", "PINCH_OFF"), ("TRIG_ON", "TRIG_OFF")):
+        if on in vals and off in vals and vals[off] > vals[on]:
+            setattr(gm, on, vals[on])
+            setattr(gm, off, vals[off])
+    if "PRE_PINCH" in vals:
+        gm.PRE_PINCH = vals["PRE_PINCH"]
+
+
+def is_calibrated(gm):
+    return any(k in gm.__dict__ for k in CAL_LIMITS)
+
+
+class CalibrationSession:
+    """The calibration steps, fed with the tracker's hand measurements (state.measure) by the
+    window. Hold steps record a still pose for HOLD seconds; press steps record the closest
+    the fingers get in each of PRESSES pinches. No Tk in here, so it can be tested alone."""
+    HOLD = 2.0
+    PRESSES = 3
+    STEPS = {"pinch": ("open", "pinch_l", "pinch_r"), "trigger": ("open", "thumb_up", "thumb_down")}
+    KEY = {"pinch_l": ("pinch_l", "pinch_r"), "pinch_r": ("pinch_r", "pinch_l"), "thumb_down": ("thumb", None)}
+    PRESS_AT = {"thumb_down": (0.72, 0.85)}  # (closed below, open again above) x the open reading
+    TEXT = {  # title, instructions, hint when nothing happens for a while
+        "open": ("Relax your hand",
+                 "Hold your hand up, palm to the camera, open and relaxed - the way you'll hold it "
+                 "to move the cursor. Keep it there for 2 seconds.",
+                 "Open your hand, palm towards the camera."),
+        "pinch_l": ("Pinch thumb + index, 3 times",
+                    "Touch your thumb and index fingertips together, then open again. Pinch the way "
+                    "you naturally would to click.",
+                    "Not seeing a pinch yet: bring the fingertips fully together, then apart."),
+        "pinch_r": ("Pinch thumb + middle, 3 times",
+                    "Now the same with your middle finger (that's the right click).",
+                    "Not seeing a pinch yet: touch thumb and middle fingertip, then open."),
+        "thumb_up": ("Make a finger gun",
+                     "Point your index finger up, other fingers curled, thumb sticking up. "
+                     "Hold it for 2 seconds.",
+                     "Index finger up, the other fingers curled into your palm."),
+        "thumb_down": ("Press the trigger, 3 times",
+                       "Lower your thumb onto the side of your index finger, then lift it again.",
+                       "Not seeing it yet: press the thumb right down onto the index finger."),
+    }
+
+    def __init__(self, style="pinch"):
+        self.steps = self.STEPS.get(style, self.STEPS["pinch"])
+        self.i = 0
+        self.data = {k: [] for k in ("open", "pinch_l", "pinch_r", "thumb_up", "thumb_down")}
+        self.result = None  # (thresholds, problems) once done
+        self.hint = ""
+        self._new_step()
+
+    def _new_step(self):
+        self.held, self.prev_t, self.t0 = 0.0, None, None
+        self.down, self.low, self.low_other, self.wrong = False, None, None, 0
+        self.hint = ""
+
+    @property
+    def done(self):
+        return self.i >= len(self.steps)
+
+    @property
+    def step(self):
+        return None if self.done else self.steps[self.i]
+
+    def progress(self):
+        if self.done:
+            return 1.0
+        if self.step in self.KEY:
+            return len(self.data[self.step]) / self.PRESSES
+        return min(self.held / self.HOLD, 1.0)
+
+    def _baseline(self):
+        if self.step == "thumb_down":
+            return _pct(self.data["thumb_up"], 0.5)
+        return _pct([m[self.step] for m in self.data["open"]], 0.5)
+
+    def feed(self, m):
+        """One measurement (or None: no hand). Returns True when a step finished."""
+        if self.done:
+            return False
+        if m is None:
+            self.prev_t = None
+            self.hint = "Show your hand to the camera."
+            return False
+        t = m.get("t", 0.0)
+        if t == self.prev_t:
+            return False  # same camera frame as last time
+        dt = min(t - self.prev_t, 0.15) if self.prev_t is not None else 0.0
+        self.prev_t = t
+        self.t0 = t if self.t0 is None else self.t0
+        step, slow = self.step, t - self.t0 > 12
+        if step in ("open", "thumb_up"):
+            good = m["fingers"] >= 3 if step == "open" else 1 <= m["fingers"] <= 2
+            if not good:
+                self.hint = self.TEXT[step][2]
+                return False
+            self.held += dt
+            self.data[step].append(m if step == "open" else m["thumb"])
+            self.hint = "Hold still..."
+            if self.held < self.HOLD:
+                return False
+        else:
+            key, other = self.KEY[step]
+            base = self._baseline()
+            v = m[key]
+            lo, hi = self.PRESS_AT.get(step, (0.6, 0.8))
+            if not self.down:
+                if v < lo * base:
+                    self.down, self.low, self.low_other = True, v, m[other] if other else None
+            else:
+                if v < self.low:
+                    self.low, self.low_other = v, m[other] if other else None
+                if v > hi * base:  # opened again: one pinch done
+                    self.down = False
+                    if self.low_other is not None and self.low_other < self.low:
+                        self.wrong += 1  # the thumb went to the other finger
+                    else:
+                        self.data[step].append(self.low)
+            n = len(self.data[step])
+            if self.wrong and not n:
+                self.hint = ("That looked like the " + ("middle" if step == "pinch_l" else "index")
+                             + " finger - use the one shown above.")
+            else:
+                self.hint = (f"{n} of {self.PRESSES} done" + (". " + self.TEXT[step][2]
+                                                          if slow and not n else ""))
+            if n < self.PRESSES:
+                return False
+        self.i += 1
+        self._new_step()
+        if self.done:
+            self.result = derive_thresholds(self.data)
+        return True
+
+
 # ---------------------------------------------------------------- shared state
 class AppState:
     """Shared between the tracking thread, the tray menu and the global hotkey."""
@@ -896,6 +1106,8 @@ class AppState:
         self.fps = 0.0
         self.hand = hand       # "Right" or "Left"
         self.quit = False
+        self.calibrating = False  # the window is calibrating: no mouse control
+        self.measure = None       # latest GestureMouse.measure() of the hand (+ "t"), for calibration
         self.on_change = lambda: None  # set by the UI/tray to refresh their display
 
     def toggle_pause(self):
@@ -1025,7 +1237,12 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
                     lm = result.hand_landmarks[i]
                     break
 
-            if lm:
+            state.measure = dict(gm.measure(lm), t=now) if lm else None
+            if state.calibrating:  # setting up in the window: measure only, no mouse control
+                gm.release_all()
+                gm.resume = True
+                gm.state = "calibrating" if lm else "no hand"
+            elif lm:
                 gm.update(lm, now)
             else:
                 gm.lost(now)
@@ -1156,28 +1373,47 @@ def make_tray(state, gm, post):
 
 
 # ---------------------------------------------------------------- app window
+# One line each, so the window fits small screens (the first-run tour explains more).
 GESTURES_TRIGGER = [
-    ("Point with your index", "Aim / move. Other fingers curled, thumb up like a finger gun."),
-    ("Thumb down on index", "Left button. Hold it down to shoot or drag."),
-    ("Middle finger up too", "Right button, held while up (aim down sights)."),
-    ("Index + pinky up, tilt", "Scroll. Tilt up or down and hold (switch weapons)."),
-    ("Fist", "Freeze the cursor so you can move your hand back."),
-    ("Hand at the side edge", "Keeps turning / gliding that way."),
+    ("Point with your index", "Aim / move (finger gun)."),
+    ("Thumb down on index", "Left button: hold to shoot."),
+    ("Middle finger up too", "Right button (aim sights)."),
+    ("Index + pinky up, tilt", "Scroll (switch weapons)."),
+    ("Fist", "Freeze, move hand back."),
+    ("Hand at the side edge", "Keep turning that way."),
 ]
 
 GESTURES = [
-    ("Open hand, move it", "Move the cursor. Small slow moves are precise, flick to go far."),
-    ("Thumb + index pinch", "Left click. Hold the pinch to drag."),
+    ("Open hand, move it", "Move. Flick to go far."),
+    ("Thumb + index pinch", "Left click. Hold to drag."),
     ("Thumb + middle pinch", "Right click."),
-    ("Peace sign, tilt + hold", "Scroll. Tilt up or down and hold; further = faster."),
-    ("Fist", "Freeze the cursor so you can move your hand back."),
-    ("Hand at the side edge", "Cursor keeps gliding that way, e.g. to your other monitor."),
+    ("Peace sign, tilt + hold", "Scroll up / down."),
+    ("Fist", "Freeze, move hand back."),
+    ("Hand at the side edge", "Glide on (other monitor)."),
 ]
+
+TOUR = {  # first-run quick tour: the essentials, before calibrating
+    "pinch": [
+        ("Move", "Hold your hand up, palm to the camera, and move it like on a trackpad. "
+                 "Slow is precise, a flick goes far."),
+        ("Click", "Pinch thumb + index. Keep pinching to drag. Thumb + middle = right click."),
+        ("Scroll", "Peace sign, then tilt your hand up or down and hold."),
+        ("Re-center", "Make a fist: the cursor freezes while you move your hand back."),
+    ],
+    "trigger": [
+        ("Aim", "Point your index finger like a finger gun, thumb up, and move it."),
+        ("Shoot", "Press your thumb down onto the index finger (held = button held). "
+                  "Raise the middle finger too for the right button."),
+        ("Scroll", "Index + pinky up, then tilt and hold."),
+        ("Re-center", "Make a fist: the cursor freezes while you move your hand back."),
+    ],
+}
 
 STATUS_TEXT = {
     "move": "Tracking your hand", "click": "Click", "drag": "Dragging", "right click": "Right click",
     "scroll": "Scrolling", "clutch (fist)": "Cursor frozen (fist)", "no hand": "Show your hand to the camera",
     "aim": "Aiming", "shoot": "Left button down", "aim (right)": "Right button down",
+    "calibrating": "Setting up - mouse paused",
 }
 
 
@@ -1197,6 +1433,10 @@ class ControlPanel:
         self.queue = queue.Queue()
         self.tray = None
         self.photo = None
+        self.cal = None  # CalibrationSession while measuring
+        cfg = load_settings()
+        # first launch: offer the tour + calibration as soon as the window is on screen
+        self.cal_pending = not cfg.get("setup_done") and not cfg.get("calibration")
 
         self.root = root = tk.Tk()
         root.title(APP_NAME)
@@ -1245,6 +1485,11 @@ class ControlPanel:
         st.map("TCheckbutton", indicatorcolor=[("selected", A)], indicatorbackground=[("selected", A)],
                background=[("active", P)])
         st.configure("Horizontal.TScale", background=P, troughcolor=B)
+        st.configure("Title.TLabel", background=P, foreground=T, font=("Segoe UI", 13, "bold")
+                     if sys.platform == "win32" else ("Helvetica", 15, "bold"))
+        st.configure("Hint.TLabel", background=P, foreground=self.OK)
+        st.configure("Cal.Horizontal.TProgressbar", troughcolor=B, background=A, bordercolor=L,
+                     lightcolor=A, darkcolor=A)
 
     def _build(self):
         tk, ttk, root = self.tk, self.ttk, self.root
@@ -1258,7 +1503,7 @@ class ControlPanel:
 
         # left: camera
         cam = ttk.Frame(root, style="Panel.TFrame", padding=12)
-        cam.grid(row=1, column=0, sticky="n", padx=(16, 8), pady=(0, 16))
+        cam.grid(row=1, column=0, sticky="n", padx=(16, 8), pady=(0, 12))
         self.preview = tk.Label(cam, bg="#000000", fg=self.MUTED, width=400, height=300,
                                 text="Camera preview off", compound="center")
         self.preview.pack()
@@ -1271,8 +1516,14 @@ class ControlPanel:
         self.fps_label.pack(side="right")
 
         # right: settings + guide
-        side = ttk.Frame(root, style="Panel.TFrame", padding=14)
-        side.grid(row=1, column=1, sticky="n", padx=(8, 16), pady=(0, 16))
+        right = ttk.Frame(root, style="Panel.TFrame")
+        right.grid(row=1, column=1, sticky="n", padx=(8, 16), pady=(0, 12))
+        self.side = side = ttk.Frame(right, style="Panel.TFrame", padding=14)
+        side.grid(row=0, column=0, sticky="nsew")
+        # calibration / first-run tour: shown in place of the settings (camera stays visible)
+        self.calib = ttk.Frame(right, style="Panel.TFrame", padding=14)
+        self.calib.grid(row=0, column=0, sticky="nsew")
+        side.tkraise()
 
         ttk.Label(side, text="Which hand?", style="Section.TLabel").pack(anchor="w")
         hand_row = ttk.Frame(side, style="Panel.TFrame")
@@ -1319,7 +1570,19 @@ class ControlPanel:
 
         self.auto_var = tk.BooleanVar(value=autostart_enabled())
         ttk.Checkbutton(side, text="Start when computer starts", variable=self.auto_var,
-                        command=lambda: self.set_autostart(self.auto_var.get())).pack(anchor="w", pady=(4, 12))
+                        command=lambda: self.set_autostart(self.auto_var.get())).pack(anchor="w", pady=(0, 12))
+
+        fit = ttk.Frame(side, style="Panel.TFrame")
+        fit.pack(fill="x")
+        ttk.Label(fit, text="Fit to your hand", style="Section.TLabel").pack(side="left")
+        self.fit_label = ttk.Label(fit, text="", style="Muted.TLabel")
+        self.fit_label.pack(side="right")
+        fit_row = ttk.Frame(side, style="Panel.TFrame")
+        fit_row.pack(anchor="w", pady=(6, 0))
+        ttk.Button(fit_row, text="Calibrate", command=self.open_calibration).pack(side="left", padx=(0, 8))
+        self.reset_btn = ttk.Button(fit_row, text="Reset to defaults", command=self.reset_calibration)
+        self.reset_btn.pack(side="left")
+        self._show_fit()
 
         ttk.Label(cam, text="Gestures", style="Section.TLabel").pack(anchor="w", pady=(14, 2))
         self.guide = ttk.Frame(cam, style="Panel.TFrame")
@@ -1429,6 +1692,159 @@ class ControlPanel:
         self.auto_var.set(autostart_enabled())
         self.update_tray()
 
+    # ---------------------------------------------------------- calibration
+    def _show_fit(self):
+        on = is_calibrated(self.gm)
+        self.fit_label.configure(text="tuned to you" if on else "default settings")
+        self.reset_btn.state(["!disabled"] if on else ["disabled"])
+
+    def reset_calibration(self):
+        apply_calibration(self.gm, None)
+        save_settings(calibration=None)
+        self._show_fit()
+
+    def open_calibration(self, first_run=False):
+        """Show the setup panel (tour on first run) in place of the settings. Mouse control
+        is paused while it is open; the camera is turned on if it was paused."""
+        if self.state.calibrating:
+            return
+        self.cal_first, self.cal_was_paused, self.cal = first_run, self.state.paused, None
+        self.state.calibrating = True
+        self.gm.release_all()
+        if self.state.paused:
+            self.state.toggle_pause()
+        self.calib.tkraise()
+        self._cal_intro()
+        self.refresh()
+
+    def close_calibration(self):
+        if not self.state.calibrating:
+            return
+        self.cal = None
+        self.state.calibrating = False
+        self.side.tkraise()
+        save_settings(setup_done=True)
+        if self.cal_was_paused and not self.state.paused:
+            self.state.toggle_pause()
+        self._show_fit()
+        self.refresh()
+
+    def _cal_screen(self, kicker, title, body, buttons, rows=(), progress=False, notes=()):
+        """Rebuild the setup panel. buttons: (text, command, "accent" | "normal" | "right")."""
+        ttk, c, W = self.ttk, self.calib, 360
+        for w in c.winfo_children():
+            w.destroy()
+        bar = ttk.Frame(c, style="Panel.TFrame")
+        bar.pack(side="bottom", fill="x", pady=(14, 0))
+        for text, cmd, kind in buttons:
+            ttk.Button(bar, text=text, command=cmd, width=-8, style="Accent.TButton" if kind == "accent"
+                       else "TButton").pack(side="right" if kind == "right" else "left", padx=(0, 8))
+        ttk.Label(c, text=kicker.upper(), style="Muted.TLabel").pack(anchor="w")
+        ttk.Label(c, text=title, style="Title.TLabel", wraplength=W).pack(anchor="w", pady=(2, 8))
+        ttk.Label(c, text=body, style="Panel.TLabel", wraplength=W, justify="left").pack(anchor="w")
+        for name, what in rows:
+            f = ttk.Frame(c, style="Panel.TFrame")
+            f.pack(fill="x", pady=(8, 0))
+            ttk.Label(f, text=name, style="Section.TLabel", width=10).pack(side="left", anchor="n")
+            ttk.Label(f, text=what, style="Muted.TLabel", wraplength=W - 100, justify="left").pack(side="left")
+        self.cal_bar = self.cal_hint = None
+        if progress:
+            self.cal_bar = ttk.Progressbar(c, style="Cal.Horizontal.TProgressbar", maximum=1.0, length=W)
+            self.cal_bar.pack(anchor="w", pady=(18, 6))
+            self.cal_hint = ttk.Label(c, text="", style="Hint.TLabel", wraplength=W, justify="left")
+            self.cal_hint.pack(anchor="w")
+        for n in notes:
+            ttk.Label(c, text=n, style="Muted.TLabel", wraplength=W, justify="left").pack(anchor="w", pady=(10, 0))
+
+    def _cal_intro(self):
+        hand, skip = self.state.hand.lower(), ("Skip", self.close_calibration, "right")
+        start = ("Start calibration", self._cal_start, "accent")
+        if self.cal_first:
+            self._cal_screen(
+                "Welcome", "Quick tour", f"Ghost Mouse follows your {hand} hand. The basics:",
+                [start, skip], rows=TOUR.get(self.gm.style, TOUR["pinch"]),
+                notes=["Next, a 20-second check fits the clicks to your hand. "
+                       "Mouse control is off until you finish or skip. Ctrl+Alt+H pauses any time."])
+        else:
+            buttons = [("Start", self._cal_start, "accent")] + ([("Reset to defaults", self._cal_reset, "normal")]
+                                 if is_calibrated(self.gm) else []) + [skip]
+            self._cal_screen(
+                "Calibrate", "Fit the gestures to your hand",
+                "A 20-second check measures your open hand and how far you close your fingers, "
+                "then sets the click points to match.",
+                buttons, notes=[f"Use your {hand} hand. Mouse control is off until you finish."])
+
+    def _cal_reset(self):
+        self.reset_calibration()
+        self.close_calibration()
+
+    def _cal_start(self):
+        self.cal = CalibrationSession(self.gm.style)
+        self._cal_step_screen()
+
+    def _cal_step_screen(self):
+        cal = self.cal
+        title, text, _ = cal.TEXT[cal.step]
+        self._cal_screen(f"Step {cal.i + 1} of {len(cal.steps)}", title, text,
+                         [("Start over", self._cal_start, "normal"),
+                          ("Skip", self.close_calibration, "right")], progress=True,
+                         notes=["Watch your hand in the camera view. The mouse doesn't react "
+                                "to it until you finish."])
+
+    def _cal_tick(self):
+        cal = self.cal
+        if cal is None or cal.done:
+            return
+        next_step = cal.feed(self.state.measure)
+        if cal.done:
+            self._cal_result()
+        elif next_step:
+            self._cal_step_screen()
+        elif self.cal_bar is not None:
+            self.cal_bar.configure(value=cal.progress())
+            self.cal_hint.configure(text=cal.hint)
+
+    def _cal_result(self):
+        cal, problems = self.cal.result
+        trigger = "thumb_down" in self.cal.steps
+        on_k, off_k = ("TRIG_ON", "TRIG_OFF") if trigger else ("PINCH_ON", "PINCH_OFF")
+        what = "trigger press" if trigger else "pinch"
+        skip = ("Skip", self.close_calibration, "right")
+        if on_k not in cal:
+            self._cal_screen("Calibration", "Couldn't measure that",
+                             f"Your {what} and your open hand looked too alike to set a safe click "
+                             "point, so the defaults stay. Try again with the fingertips fully "
+                             "touching and your hand clearly in view.",
+                             [("Try again", self._cal_start, "accent"), skip])
+            return
+        on, off = cal[on_k], cal[off_k]
+        d_on, d_off = getattr(GestureMouse, on_k), getattr(GestureMouse, off_k)
+        if on > d_on + 0.03:
+            verdict = (f"Your {what} stops a little short of the standard click point, "
+                       "so clicking is now easier for you.")
+        elif on < d_on - 0.03:
+            verdict = (f"You close your fingers fully, so the click point is a bit tighter "
+                       "now: fewer accidental clicks.")
+        else:
+            verdict = "Your hand is close to the standard settings; only small adjustments."
+        notes = [f"Click at {on:.2f}, release at {off:.2f} palm lengths "
+                 f"(standard {d_on:.2f} / {d_off:.2f})."]
+        if cal.get("palm", 1.0) < 0.08:
+            notes.append("Tip: your hand looks small in the picture. Sitting a little closer "
+                         "to the camera makes tracking steadier.")
+        self._cal_screen("Done", "Fitted to your hand", verdict,
+                         [("Save", lambda: self._cal_save(cal), "accent"),
+                          ("Redo", self._cal_start, "normal"), ("Don't save", self.close_calibration, "right")],
+                         notes=notes)
+
+    def _cal_save(self, cal):
+        merged = load_settings().get("calibration")
+        merged = dict(merged) if isinstance(merged, dict) else {}
+        merged.update(cal)
+        apply_calibration(self.gm, merged)
+        save_settings(calibration=merged)
+        self.close_calibration()
+
     def show(self):
         self.root.deiconify()
         self.root.lift()
@@ -1438,6 +1854,7 @@ class ControlPanel:
             pass
 
     def on_close(self):
+        self.close_calibration()  # hidden, it can't be finished: give the mouse back
         if self.has_tray:
             self.root.withdraw()  # keep running in the tray
         else:
@@ -1472,9 +1889,7 @@ class ControlPanel:
         elif self.state.quit:
             self.status.configure(text="Stopped", foreground=self.WARN)
         else:
-            st = self.gm.state
-            self.status.configure(text=STATUS_TEXT.get(st, st),
-                                  foreground=self.MUTED if st == "no hand" else self.OK)
+            self.refresh_status_light()
         if self.hand_var.get() != self.state.hand:
             self.hand_var.set(self.state.hand)
             self._show_hand()
@@ -1518,7 +1933,12 @@ class ControlPanel:
             return
 
         visible = self.root.state() != "withdrawn"
-        self.state.publish = visible and self.show_cam.get() and not self.state.paused
+        if visible and self.cal_pending:
+            self.cal_pending = False
+            self.open_calibration(first_run=True)
+        self.state.publish = (visible and (self.show_cam.get() or self.state.calibrating)
+                              and not self.state.paused)
+        self._cal_tick()
         if visible:
             self.refresh_status_light()
             frame = self.state.frame
@@ -1528,17 +1948,17 @@ class ControlPanel:
                 self.preview.configure(image=self.photo, text="", width=frame.shape[1], height=frame.shape[0])
             else:
                 self.photo = None
-                text = ("Paused" if self.state.paused else
-                        "Starting camera..." if self.show_cam.get() else "Camera preview off")
+                text = ("Paused" if self.state.paused else "Starting camera..."
+                        if self.show_cam.get() or self.state.calibrating else "Camera preview off")
                 self.preview.configure(image="", text=text, width=55, height=17)
             self.fps_label.configure(text=f"{self.state.fps:.0f} fps" if self.state.publish else "")
         self.root.after(40, self.poll)
 
     def refresh_status_light(self):
         if not self.state.paused and not self.state.quit:
-            st = self.gm.state
-            self.status.configure(text=STATUS_TEXT.get(st, st),
-                                  foreground=self.MUTED if st == "no hand" else self.OK)
+            st = "calibrating" if self.state.calibrating and self.gm.state != "no hand" else self.gm.state
+            self.status.configure(text=STATUS_TEXT.get(st, st), foreground=(
+                self.MUTED if st == "no hand" else self.WARN if st == "calibrating" else self.OK))
 
     def run(self):
         self.root.mainloop()
@@ -1606,6 +2026,7 @@ def main():
     game = args.game or bool(cfg.get("game", False))
     gm = GestureMouse(sw, sh, args.margin, scroll, speed, "absolute" if args.absolute else "relative",
                       bounds=desktop_bounds(sw, sh), pointer=pointer, style=style, game=game)
+    apply_calibration(gm, cfg.get("calibration"))
     check_macos_accessibility()
 
     # macOS shows the camera-permission prompt on first use; keep retrying while it's open.
