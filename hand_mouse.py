@@ -3,9 +3,9 @@ Ghost Mouse - control your mouse cursor with your right hand via webcam.
 
 Gestures (right hand, palm facing the camera):
   Open hand, move it ......... moves the cursor
-  Thumb + index pinch ........ left click (hold the pinch to drag)
+  Thumb + index pinch ........ left click (pinch twice = double-click, hold the pinch to drag)
   Thumb + middle pinch ....... right click
-  Index + middle up only ..... scroll mode (move hand up/down to scroll)
+  Index + middle up only ..... scroll mode (move hand up/down to scroll, left/right = sideways)
   Fist ....................... "clutch": cursor freezes so you can re-center your hand
 
 Runs in the background with a tray icon (Windows/Linux): right-click it to pause,
@@ -350,6 +350,13 @@ class GestureMouse:
     # Joystick scrolling: hold the peace sign above/below where you started it.
     SCROLL_DEADZONE = 0.035  # fraction of frame height you can drift without scrolling
     SCROLL_MAX = 30.0        # notches per second at full tilt (times scroll_speed)
+    SCROLL_HDEADZONE = 0.06  # sideways drift allowed before it scrolls sideways (wider: hands drift)
+
+    # Work helpers (pinch style)
+    DOUBLE_TIME = 0.5     # a 2nd pinch this soon after the 1st (press to press) can be a double-click
+    DOUBLE_SNAP = 0.015   # ...and if the cursor drifted less than this (main-screen widths) since,
+                          # it goes back to the exact spot first, so the OS sees a double-click
+    DRAG_PRECISION = 0.5  # while dragging, slow moves get this much of the normal gain (selecting text)
 
     # Relative movement
     BASE_GAIN = 1.6     # cursor pixels per "screen pixel" of hand motion when moving slowly
@@ -403,6 +410,11 @@ class GestureMouse:
         self.right_count = 0
         self.pose, self.pose_count = None, 0
         self.scroll_ref = None
+        self.scroll_refx = None      # where the scroll sign started, sideways
+        self.scroll_axis = None      # "v" or "h": the axis a scroll locked onto (no diagonal drift)
+        self.hscroll_acc = 0.0
+        self.press_pos = None        # cursor position at the last left press
+        self.last_click = None       # (position, press time) of the last quick click, for double-click
         self.offx = self.offy = 0.0  # shift added by the fist "clutch"
         self.resume = False          # re-anchor the cursor on the next move
         self.last_seen = None
@@ -509,7 +521,7 @@ class GestureMouse:
         # --- scroll: index + middle up, ring + pinky down, no pinch
         if pose == "scroll":
             self.right_pinched, self.right_count = False, 0
-            self._scroll_joystick(ay, dt)
+            self._scroll_joystick(ay, dt, ax)
             return
         self.scroll_ref = None
 
@@ -517,12 +529,14 @@ class GestureMouse:
         # the thumb is nearer the index than the middle finger.
         if (not self.left_down and not self.right_pinched
                 and pinch_l < self.PINCH_ON and pinch_l < pinch_r):
+            self._snap_double_click(now)
             self.mouse.press(Button.left)
             self.left_down = True
             self.left_since = now
         elif self.left_down and pinch_l > self.PINCH_OFF:
             self._release_left()
             self.released_at = now
+            self._remember_click(now)
 
         # --- right click (thumb + middle), only when not left-pinching. The thumb must be
         # clearly nearer the middle tip than the index tip for a couple of frames, so closing
@@ -566,6 +580,37 @@ class GestureMouse:
             self.state = "right click"
         else:
             self.state = "move"
+
+    def _cursor_pos(self):
+        try:
+            return tuple(self.mouse.position)
+        except Exception:  # noqa: BLE001 - some backends can't report the position
+            return None
+
+    def _snap_double_click(self, now):
+        """Called right before a left press. A second pinch soon after a click usually lands a
+        few pixels off (the hand twitches as the fingers open and close), and the OS then sees
+        two single clicks. If it is close enough to be meant as a double-click, put the cursor
+        back on the exact spot of the first click. Works for triple-clicks too."""
+        pos = self._cursor_pos()
+        self.press_pos = pos
+        if (self.last_click is None or pos is None or self.game or self.mode != "relative"
+                or now - self.last_click[1] > self.DOUBLE_TIME):
+            return
+        (x0, y0), (x, y) = self.last_click[0], pos
+        if (x, y) != (x0, y0) and math.hypot(x - x0, y - y0) <= self.DOUBLE_SNAP * self.sw:
+            self.mouse.position = (x0, y0)
+            self.cx, self.cy = float(x0), float(y0)
+            self.last_set = (x0, y0)
+            self.press_pos = (x0, y0)
+
+    def _remember_click(self, now):
+        """After a left release: remember a quick click (not a drag) for _snap_double_click."""
+        pos, p0 = self._cursor_pos(), self.press_pos
+        quick = now - self.left_since <= self.DOUBLE_TIME
+        still = (pos is not None and p0 is not None
+                 and math.hypot(pos[0] - p0[0], pos[1] - p0[1]) <= self.DOUBLE_SNAP * self.sw)
+        self.last_click = (p0, self.left_since) if quick and still else None
 
     def _update_trigger(self, lm, now, dt, size, idx, mid, ring, pinky, ax, ay):
         """Finger-gun style, made for games but fine everywhere:
@@ -629,23 +674,41 @@ class GestureMouse:
             self._move_absolute(ax, ay, now, hold)
         self.state = ("shoot" if self.left_down else "aim (right)" if self.right_down else "aim")
 
-    def _scroll_joystick(self, ay, dt):
+    def _scroll_joystick(self, ay, dt, ax=None):
         """Joystick: where you make the scroll sign is "neutral". Hold your hand a little
-        above it to keep scrolling up, below to scroll down; further = faster."""
+        above it to keep scrolling up, below to scroll down; further = faster. Given ax
+        (pinch style), holding it to the left/right scrolls sideways. A scroll locks onto the
+        axis it started on until the hand is back at neutral, so drifting sideways while
+        scrolling down (or the reverse) does nothing."""
         if self.scroll_ref is None:
-            self.scroll_ref = ay
-            self.scroll_acc = 0.0
+            self.scroll_ref, self.scroll_refx = ay, ax
+            self.scroll_acc = self.hscroll_acc = 0.0
+            self.scroll_axis = None
         off = self.scroll_ref - ay  # > 0: hand is higher than where it started
         mag = max(abs(off) - self.SCROLL_DEADZONE, 0.0)
-        if mag > 0:
+        offx = (ax - self.scroll_refx) * self.aspect if ax is not None and self.scroll_refx is not None else 0.0
+        magx = max(abs(offx) - self.SCROLL_HDEADZONE, 0.0)
+        if self.scroll_axis is None:
+            if mag > 0 or magx > 0:
+                self.scroll_axis = "h" if magx > mag else "v"
+        elif mag == 0 and magx == 0:
+            self.scroll_axis = None  # back at neutral: free to pick an axis again
+        if self.scroll_axis == "v":
             rate = self.SCROLL_MAX * self.scroll_speed * min(mag / 0.15, 1.0) ** 1.5
             self.scroll_acc += math.copysign(rate * dt, off)
+        elif self.scroll_axis == "h":
+            rate = self.SCROLL_MAX * self.scroll_speed * min(magx / 0.15, 1.0) ** 1.5
+            self.hscroll_acc += math.copysign(rate * dt, offx)  # > 0: hand to the right
         # Windows accepts fractions of a notch (smooth); elsewhere send whole notches.
         unit = 0.1 if sys.platform == "win32" else 1.0
         steps = int(self.scroll_acc / unit) * unit
         if steps:
             self.mouse.scroll(0, steps)
             self.scroll_acc -= steps
+        hsteps = int(self.hscroll_acc / unit) * unit
+        if hsteps:
+            self.mouse.scroll(hsteps, 0)
+            self.hscroll_acc -= hsteps
         self.prev_h = None
         self.fx.reset()
         self.fy.reset()
@@ -686,7 +749,10 @@ class GestureMouse:
         # hand speed in screen-widths per second -> gain from BASE_GAIN (slow) to MAX_GAIN (fast)
         v = math.hypot(dx / self.sw, dy / self.sh) / dt
         t = min(max((v - 0.15) / 1.2, 0.0), 1.0)
-        gain = self.speed * (self.BASE_GAIN + (self.MAX_GAIN - self.BASE_GAIN) * t * t * (3 - 2 * t))
+        base = self.BASE_GAIN
+        if self.left_down and self.style == "pinch":
+            base *= self.DRAG_PRECISION  # dragging: slow moves are finer (select text); flicks aren't
+        gain = self.speed * (base + (self.MAX_GAIN - base) * t * t * (3 - 2 * t))
         # Edge glide, left/right only (a relaxed, low hand often sits near the bottom edge,
         # which must not drag the cursor down).
         e, gx = self.EDGE, 0.0
@@ -1167,11 +1233,16 @@ GESTURES_TRIGGER = [
 
 GESTURES = [
     ("Open hand, move it", "Move the cursor. Small slow moves are precise, flick to go far."),
-    ("Thumb + index pinch", "Left click. Hold the pinch to drag."),
+    ("Thumb + index pinch", "Left click; twice = double-click. Hold to drag (slow = extra "
+                            "fine, for selecting text)."),
     ("Thumb + middle pinch", "Right click."),
-    ("Peace sign, tilt + hold", "Scroll. Tilt up or down and hold; further = faster."),
+    ("Peace sign, tilt + hold", "Scroll. Tilt up or down and hold; further = faster. "
+                                "Left or right scrolls sideways."),
     ("Fist", "Freeze the cursor so you can move your hand back."),
     ("Hand at the side edge", "Cursor keeps gliding that way, e.g. to your other monitor."),
+    ("Other hand on keys", "Cmd + pinch: link in a new tab. Shift + pinch: extend a selection."
+     if sys.platform == "darwin" else
+     "Ctrl + pinch: link in a new tab. Ctrl + scroll: zoom. Shift + pinch: extend a selection."),
 ]
 
 STATUS_TEXT = {
