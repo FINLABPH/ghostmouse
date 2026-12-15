@@ -1,6 +1,6 @@
 __pycache__/
 *.pyc
-build/
-dist/
+/build/
+/dist/
 *.spec
-hand_landmarker.task
+/hand_landmarker.task
