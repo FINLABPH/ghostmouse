@@ -7,8 +7,13 @@ Control your mouse with your right hand using your webcam.
 ## Download (no Python needed)
 Get the file for your computer from the **Releases** page (right side of the repo page):
 
-- **Windows**: `HandMouse-Windows.zip` → unzip → double-click `HandMouse.exe`.
-  If SmartScreen warns you, click *More info → Run anyway*.
+- **Windows** (recommended): [`GhostMouse-Setup.exe`](https://github.com/FINLABPH/ghostmouse/releases/latest/download/GhostMouse-Setup.exe)
+  → run it (no admin rights needed). It installs to your user folder, adds a Start menu shortcut
+  (optionally a desktop shortcut and *start when I sign in*) and can be uninstalled from
+  Settings → Apps. Running a newer installer updates it in place.
+  **Portable**: [`HandMouse-Windows.zip`](https://github.com/FINLABPH/ghostmouse/releases/latest/download/HandMouse-Windows.zip)
+  → unzip → double-click `HandMouse.exe`.
+  Either way, if SmartScreen warns you, click *More info → Run anyway* (the app isn't code-signed).
 - **macOS (Apple Silicon, M1 and newer)**: `HandMouse-macOS.zip`. **Intel Mac**: `HandMouse-macOS-Intel.zip`.
   Unzip and double-click `HandMouse.app`. The first time, macOS blocks it: open
   System Settings → Privacy & Security, scroll down and click **Open Anyway**.
@@ -24,6 +29,10 @@ Python 3.9–3.13 and a webcam.
     python hand_mouse.py
 
 The hand model (~8 MB) downloads automatically on first run.
+
+The downloaded apps check GitHub for a newer release at most once a day and show
+*Update available* in the window and tray menu (turn it off with **Check for updates**).
+Running from source never checks.
 
 ## Using it
 Open Ghost Mouse and its window appears:

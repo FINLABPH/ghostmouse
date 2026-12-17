@@ -37,6 +37,9 @@ except Exception as e:  # noqa: BLE001 - reported nicely in main()
     _PYNPUT_ERROR = e
 
 APP_NAME = "Ghost Mouse"
+VERSION = "dev"  # the release build replaces this with e.g. "1.0.42"
+RELEASES_URL = "https://github.com/FINLABPH/ghostmouse/releases/latest"
+UPDATE_API = "https://api.github.com/repos/FINLABPH/ghostmouse/releases/latest"
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
     "hand_landmarker/float16/latest/hand_landmarker.task"
@@ -962,6 +965,60 @@ def save_settings(**changes):
         print(f"Could not save settings: {e}", file=sys.stderr)
 
 
+# ---------------------------------------------------------------- update check
+UPDATE_INTERVAL = 24 * 3600  # ask GitHub at most once a day
+
+
+def parse_version(v):
+    """"v1.0.42" / "1.0.42" -> (1, 0, 42); None if it isn't a release version (e.g. "dev")."""
+    parts = str(v or "").strip().lstrip("vV").split(".")
+    try:
+        return tuple(int(p) for p in parts) if len(parts) >= 2 else None
+    except ValueError:
+        return None
+
+
+def newer_release(tag, current=None):
+    """tag if that release is newer than the running version, else None."""
+    have, latest = parse_version(VERSION if current is None else current), parse_version(tag)
+    return tag if have and latest and latest > have else None
+
+
+def fetch_latest_tag(timeout=5):
+    """Tag of the latest GitHub release, e.g. "v1.0.42". Raises on any network problem."""
+    import json
+    req = urllib.request.Request(UPDATE_API, headers={
+        "User-Agent": "GhostMouse-update-check", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return str(json.loads(r.read(65536).decode("utf-8"))["tag_name"])
+
+
+def check_for_update(cfg, now=None, fetch=None, current=None):
+    """Runs on a background thread. Returns (newer tag or None, settings to save or None).
+    Never raises; asks GitHub at most once a day (otherwise uses the last answer); does
+    nothing when turned off or when running from source (version "dev")."""
+    current = VERSION if current is None else current
+    if not cfg.get("update_check", True) or parse_version(current) is None:
+        return None, None
+    now = time.time() if now is None else now
+    last = cfg.get("update_checked")
+    if isinstance(last, (int, float)) and 0 <= now - last < UPDATE_INTERVAL:
+        return newer_release(cfg.get("update_latest"), current), None
+    try:
+        tag = (fetch or fetch_latest_tag)()
+    except Exception:  # noqa: BLE001 - offline, rate limited, bad answer: try next start
+        return newer_release(cfg.get("update_latest"), current), None
+    return newer_release(tag, current), {"update_checked": now, "update_latest": tag}
+
+
+def open_releases_page():
+    import webbrowser
+    try:
+        webbrowser.open(RELEASES_URL)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # ---------------------------------------------------------------- calibration
 # Per-user thresholds that override GestureMouse's class defaults, with the range a saved
 # value must be in to be used (a hand-edited settings file can't make clicking impossible).
@@ -1174,6 +1231,7 @@ class AppState:
         self.quit = False
         self.calibrating = False  # the window is calibrating: no mouse control
         self.measure = None       # latest GestureMouse.measure() of the hand (+ "t"), for calibration
+        self.update_tag = None    # newer release to offer in the tray menu, set by the window
         self.on_change = lambda: None  # set by the UI/tray to refresh their display
 
     def toggle_pause(self):
@@ -1434,6 +1492,8 @@ def make_tray(state, gm, post):
             Item("Scroll speed", Menu(*[speed_item(n, SCROLL_SPEEDS, "scroll_speed") for n in SCROLL_SPEEDS])),
             Item("Start when computer starts", toggle_autostart, checked=lambda it: autostart_enabled()),
             Menu.SEPARATOR,
+            Item(lambda it: f"Update available: {state.update_tag}", lambda i, it: post("download"),
+                 visible=lambda it: bool(state.update_tag)),
             Item("Quit", lambda i, it: post("quit")),
         ))
 
@@ -1500,6 +1560,7 @@ class ControlPanel:
         self.tray = None
         self.photo = None
         self.cal = None  # CalibrationSession while measuring
+        self.update_tag = None  # newer release, if any (see check_updates)
         cfg = load_settings()
         # first launch: offer the tour + calibration as soon as the window is on screen
         self.cal_pending = not cfg.get("setup_done") and not cfg.get("calibration")
@@ -1521,6 +1582,7 @@ class ControlPanel:
             root.withdraw()
         self.refresh()
         root.after(40, self.poll)
+        root.after(3000, self.check_updates)
 
     # ---------------------------------------------------------- look
     def _style(self):
@@ -1562,6 +1624,10 @@ class ControlPanel:
         top = ttk.Frame(root, padding=(16, 14, 16, 8))
         top.grid(row=0, column=0, columnspan=2, sticky="ew")
         ttk.Label(top, text=APP_NAME, style="Head.TLabel").pack(side="left")
+        # "Update available" link, shown by show_update() when there is a newer release
+        self.update_link = tk.Label(top, text="", bg=self.BG, fg=self.ACCENT, cursor="hand2", font=(
+            ("Segoe UI", 10, "underline") if sys.platform == "win32" else ("Helvetica", 11, "underline")))
+        self.update_link.bind("<Button-1>", lambda e: open_releases_page())
         self.pause_btn = ttk.Button(top, text="Pause", style="Accent.TButton", command=self.toggle_pause)
         self.pause_btn.pack(side="right")
         self.status = ttk.Label(top, text="", style="Status.TLabel")
@@ -1635,8 +1701,13 @@ class ControlPanel:
         self._slider(side, "Scroll speed", self.scroll_var, 0.3, 3.0, "scroll_speed")
 
         self.auto_var = tk.BooleanVar(value=autostart_enabled())
-        ttk.Checkbutton(side, text="Start when computer starts", variable=self.auto_var,
-                        command=lambda: self.set_autostart(self.auto_var.get())).pack(anchor="w", pady=(0, 12))
+        opt_row = ttk.Frame(side, style="Panel.TFrame")
+        opt_row.pack(fill="x", pady=(0, 12))
+        ttk.Checkbutton(opt_row, text="Start when computer starts", variable=self.auto_var,
+                        command=lambda: self.set_autostart(self.auto_var.get())).pack(side="left")
+        self.upd_var = tk.BooleanVar(value=load_settings().get("update_check", True))
+        ttk.Checkbutton(opt_row, text="Check for updates", variable=self.upd_var,
+                        command=lambda: self.set_update_check(self.upd_var.get())).pack(side="right")
 
         fit = ttk.Frame(side, style="Panel.TFrame")
         fit.pack(fill="x")
@@ -1756,6 +1827,32 @@ class ControlPanel:
         except Exception as e:  # noqa: BLE001
             notify(f"Could not change the start-at-login setting:\n{e}")
         self.auto_var.set(autostart_enabled())
+        self.update_tray()
+
+    # ---------------------------------------------------------- update check
+    def check_updates(self):
+        """Ask GitHub for a newer release on a background thread (at most once a day)."""
+        import threading
+        cfg = load_settings()
+
+        def work():
+            self.post("update", check_for_update(cfg))
+        threading.Thread(target=work, daemon=True).start()
+
+    def set_update_check(self, on):
+        save_settings(update_check=bool(on))
+        if on:
+            self.check_updates()
+        else:
+            self.show_update(None)
+
+    def show_update(self, tag):
+        self.update_tag = self.state.update_tag = tag
+        if tag:
+            self.update_link.configure(text=f"Update available: {tag} \u2014 Download")
+            self.update_link.pack(side="left", padx=(14, 0), pady=(4, 0))
+        else:
+            self.update_link.pack_forget()
         self.update_tray()
 
     # ---------------------------------------------------------- calibration
@@ -1987,6 +2084,14 @@ class ControlPanel:
                     self.update_tray()
                 elif kind == "autostart":
                     self.set_autostart(arg)
+                elif kind == "update":  # (newer tag or None, settings to save) from check_updates
+                    tag, changes = arg
+                    if changes:
+                        save_settings(**changes)
+                    if self.upd_var.get():
+                        self.show_update(tag)
+                elif kind == "download":
+                    open_releases_page()
                 elif kind == "refresh":
                     self.refresh()
                 elif kind == "quit":

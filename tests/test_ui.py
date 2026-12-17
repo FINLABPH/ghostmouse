@@ -93,6 +93,12 @@ hm.ControlPanel = CapCP
 mouse = MC()
 kb = KC()
 
+if mode == "normal":  # a release build that finds a newer release (no network: stubbed)
+    hm.VERSION = "1.0.1"
+    hm.fetch_latest_tag = lambda: "v1.0.999"
+    hm.open_releases_page = lambda: opened.append(1)
+opened = []
+
 if mode == "restart":  # a returning user with a saved calibration
     with open(hm.SETTINGS_PATH, "w") as f:
         json.dump({"setup_done": True, "calibration": {"PINCH_ON": 0.4, "PINCH_OFF": 0.52,
@@ -196,7 +202,27 @@ def driver_normal():
     check(f"hand moves the cursor {a} -> {b}", b[0] > a[0] + 100)
     w, h = size(ui)
     check(f"window fits a 1366x768 screen ({w}x{h})", w <= 1366 and h <= 700)
+    for _ in range(50):  # the update check starts 3 s after the window
+        if st.update_tag:
+            break
+        time.sleep(0.1)
+    time.sleep(0.3)
+    check("newer release shown in the window and the tray menu",
+          on_ui(lambda: ui.update_link.winfo_ismapped()) and st.update_tag == "v1.0.999"
+          and "v1.0.999" in ui.update_link.cget("text"))
+    saved = json.load(open(hm.SETTINGS_PATH))
+    check("update check remembered (once a day)", saved.get("update_latest") == "v1.0.999"
+          and isinstance(saved.get("update_checked"), float))
+    w, h = size(ui)
+    check(f"window with the update link still fits ({w}x{h})", w <= 1366 and h <= 700)
+    on_ui(lambda: ui.update_link.event_generate("<Button-1>"))
+    ui.post("download")
+    time.sleep(0.3)
+    check("Download link and tray item open the releases page", len(opened) == 2)
     shot("ui_shot.png")
+    on_ui(lambda: (ui.upd_var.set(False), ui.set_update_check(False)))
+    check("turning update checks off hides it", not on_ui(lambda: ui.update_link.winfo_ismapped())
+          and st.update_tag is None and json.load(open(hm.SETTINGS_PATH)).get("update_check") is False)
     ui.post("hand", "Left")
     time.sleep(1.0)
     shot("ui_left.png")
