@@ -235,22 +235,31 @@ def open_camera(index, tries):
 
 class FrameGrabber:
     """Reads the camera on its own thread and keeps only the newest frame, so hand tracking
-    always works on what the camera sees now (not on frames queued while it was busy)."""
+    always works on what the camera sees now (not on frames queued while it was busy).
+    Set `idle` to a number of seconds to hand out (and decode) only one frame that often;
+    the camera keeps running, so going back to 0 is instant."""
 
     def __init__(self, cap):
         import threading
         self.cap = cap
         self.cond = threading.Condition()
         self.frame, self.seq, self.stopped = None, 0, False
+        self.t = self.frame_t = 0.0  # when the newest / the last handed-out frame arrived
+        self.idle = 0.0
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
     def _run(self):
+        grab = getattr(self.cap, "grab", None)
         while not self.stopped:
+            if self.idle and grab is not None and time.monotonic() - self.t < self.idle:
+                if not grab():  # take the frame off the camera without decoding it
+                    time.sleep(0.01)
+                continue
             ok, frame = self.cap.read()
             if ok and frame is not None:
                 with self.cond:
-                    self.frame, self.seq = frame, self.seq + 1
+                    self.frame, self.seq, self.t = frame, self.seq + 1, time.monotonic()
                     self.cond.notify_all()
             else:
                 time.sleep(0.01)
@@ -261,6 +270,7 @@ class FrameGrabber:
             self.cond.wait_for(lambda: self.seq != last_seq or self.stopped, timeout)
             if self.seq == last_seq:
                 return False, None, last_seq
+            self.frame_t = self.t  # arrival time of the frame handed out
             return True, self.frame, self.seq
 
     def release(self):
@@ -403,7 +413,6 @@ class GestureMouse:
         self.prev_h = None
         self.rx = self.ry = 0.0
         self.aspect = 1.0  # camera width / height, so distances aren't squashed sideways
-        self.fx, self.fy = OneEuro(), OneEuro()
         self.left_down = False
         self.left_since = 0.0
         self.right_pinched = False
@@ -1170,6 +1179,7 @@ class AppState:
         self.publish = False   # the app window wants camera pictures
         self.frame = None      # latest annotated camera picture (RGB) for the app window
         self.fps = 0.0
+        self.lag_ms = 0.0      # frame arrival to mouse update, smoothed (shown next to fps)
         self.hand = hand       # "Right" or "Left"
         self.quit = False
         self.calibrating = False  # the window is calibrating: no mouse control
@@ -1225,12 +1235,72 @@ def start_hotkey(state):
 
 # ---------------------------------------------------------------- tracking loop
 WINDOW = "Ghost Mouse"
+IDLE_AFTER = 3.0      # seconds without the hand before tracking slows down to save power
+IDLE_INTERVAL = 0.1   # ...to this many seconds per frame; full speed again once a hand shows
+PREVIEW_INTERVAL = 1 / 15  # the app window's camera picture is updated at most this often
+
+
+def pick_hand(result, hand):
+    for i, handed in enumerate(result.handedness):
+        if handed[0].category_name == hand:
+            return result.hand_landmarks[i]
+    return None
+
+
+class HandTracker:
+    """Finds the wanted hand (Right/Left) in each frame, as cheaply as it safely can.
+
+    A model looking for 2 hands tells the hands apart, so the other hand is never mistaken for
+    this one, but while only one hand is in view it runs its palm detector on every frame,
+    searching for the second: about twice the work (and lag) of following one hand. So once
+    the 2-hand model has seen only the wanted hand for a few frames, a 1-hand model follows
+    it. As soon as that one loses it or ends up on the other hand, the 2-hand model takes over
+    again, on that same frame."""
+    SOLO_AFTER = 5  # frames with only the wanted hand in view before switching
+
+    def __init__(self, make):
+        self.duo = make(2)
+        try:
+            self.solo = make(1)
+        except Exception as e:  # noqa: BLE001 - the 2-hand model alone still works
+            print(f"1-hand model unavailable: {e}", file=sys.stderr)
+            self.solo = None
+        self.use_solo, self.alone = False, 0
+
+    def find(self, image, ts, hand):
+        if self.use_solo:
+            lm = pick_hand(self.solo.detect_for_video(image, ts), hand)
+            if lm is not None:
+                return lm
+            self.use_solo, self.alone = False, 0
+        result = self.duo.detect_for_video(image, ts)
+        lm = pick_hand(result, hand)
+        self.alone = self.alone + 1 if lm is not None and len(result.hand_landmarks) == 1 else 0
+        if self.alone >= self.SOLO_AFTER and self.solo is not None:
+            self.use_solo = True
+        return lm
+
+    def close(self):
+        for m in (self.duo, self.solo):
+            if m is not None:
+                m.close()
+
+
+def preview_picture(frame, lm, gm, fps):
+    """Small annotated RGB picture of the (mirrored, BGR) camera frame for the app window."""
+    h, w = frame.shape[:2]
+    view = cv2.resize(frame, (400, int(400 * h / w)), interpolation=cv2.INTER_AREA)  # draw small: cheaper
+    draw(view, lm, gm.state, False, None, fps,
+         gm.scroll_ref if gm.state == "scroll" else None, gm.SCROLL_DEADZONE, label=False,
+         edge=gm.EDGE if gm.mode == "relative" else 0.0, gliding=gm.gliding)
+    return cv2.cvtColor(view, cv2.COLOR_BGR2RGB)
 
 
 def run_tracker(args, state, gm, cap, landmarker, tray_mode):
     """Read the camera and drive the mouse until state.quit is set.
     In tray mode, closing the camera window only hides it; otherwise it quits."""
     last_ts, fps, t_prev = 0, 0.0, time.monotonic()
+    seen_at = last_preview = t_prev  # last time the hand was seen / a preview picture was made
     fail_since = None
     window_open = close_check = False
     grab = FrameGrabber(cap) if cap is not None else None
@@ -1273,6 +1343,7 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
                 grab, seq = FrameGrabber(cap), 0
                 gm.resume = True  # don't jump if the real mouse was used meanwhile
                 fail_since = None
+                seen_at = time.monotonic()
 
             ok, frame, seq = grab.read(seq)
             now = time.monotonic()
@@ -1295,13 +1366,7 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
             last_ts = ts
 
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts)
-
-            lm = None
-            for i, handed in enumerate(result.handedness):
-                if handed[0].category_name == state.hand:
-                    lm = result.hand_landmarks[i]
-                    break
+            lm = landmarker.find(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts, state.hand)
 
             state.measure = dict(gm.measure(lm), t=now) if lm else None
             if state.calibrating:  # setting up in the window: measure only, no mouse control
@@ -1313,17 +1378,20 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
             else:
                 gm.lost(now)
 
+            lag = (time.monotonic() - grab.frame_t) * 1000  # waiting for the tracker + tracking
+            state.lag_ms = 0.9 * state.lag_ms + 0.1 * lag if state.lag_ms else lag
             fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-3)
             t_prev = now
             state.fps = fps
 
-            if state.publish:  # picture for the app window
-                view = frame.copy()
-                draw(view, lm, gm.state, False, None, fps,
-                     gm.scroll_ref if gm.state == "scroll" else None, gm.SCROLL_DEADZONE, label=False,
-                     edge=gm.EDGE if gm.mode == "relative" else 0.0, gliding=gm.gliding)
-                view = cv2.resize(view, (400, int(400 * h / w)), interpolation=cv2.INTER_AREA)
-                state.frame = cv2.cvtColor(view, cv2.COLOR_BGR2RGB)
+            # Nobody's hand in view for a while (and no camera picture on screen): look less often.
+            if lm or state.calibrating or state.publish or state.show_preview:
+                seen_at = now
+            grab.idle = IDLE_INTERVAL if now - seen_at > IDLE_AFTER else 0.0
+
+            if state.publish and now - last_preview >= PREVIEW_INTERVAL:  # picture for the app window
+                last_preview = now
+                state.frame = preview_picture(frame, lm, gm, fps)
 
             if state.show_preview:
                 draw(frame, lm, gm.state, False, gm.margin if gm.mode == "absolute" else None, fps,
@@ -1498,7 +1566,7 @@ class ControlPanel:
         self.state, self.gm, self.has_tray = state, gm, has_tray
         self.queue = queue.Queue()
         self.tray = None
-        self.photo = None
+        self.photo = self.shown = None
         self.cal = None  # CalibrationSession while measuring
         cfg = load_settings()
         # first launch: offer the tour + calibration as soon as the window is on screen
@@ -2009,15 +2077,18 @@ class ControlPanel:
             self.refresh_status_light()
             frame = self.state.frame
             if self.state.publish and frame is not None:
-                from PIL import Image, ImageTk
-                self.photo = ImageTk.PhotoImage(Image.fromarray(frame))
-                self.preview.configure(image=self.photo, text="", width=frame.shape[1], height=frame.shape[0])
+                if frame is not self.shown:  # the tracker makes new pictures less often than this runs
+                    from PIL import Image, ImageTk
+                    self.photo = ImageTk.PhotoImage(Image.fromarray(frame))
+                    self.preview.configure(image=self.photo, text="", width=frame.shape[1], height=frame.shape[0])
+                    self.shown = frame
             else:
-                self.photo = None
+                self.photo = self.shown = None
                 text = ("Paused" if self.state.paused else "Starting camera..."
                         if self.show_cam.get() or self.state.calibrating else "Camera preview off")
                 self.preview.configure(image="", text=text, width=55, height=17)
-            self.fps_label.configure(text=f"{self.state.fps:.0f} fps" if self.state.publish else "")
+            self.fps_label.configure(text=f"{self.state.fps:.0f} fps \u00b7 {self.state.lag_ms:.0f} ms"
+                                     if self.state.publish else "")
         self.root.after(40, self.poll)
 
     def refresh_status_light(self):
@@ -2103,13 +2174,13 @@ def main():
         fatal(f"Could not open camera {args.camera}. Is another app using it? "
               f"Try --camera {args.camera + 1}.{extra}")
 
-    landmarker = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+    landmarker = HandTracker(lambda n: vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
         base_options=BaseOptions(model_asset_path=MODEL_PATH),
         running_mode=vision.RunningMode.VIDEO,
-        num_hands=2,  # detect both, so the other hand can't be mistaken for this one
+        num_hands=n,  # 2 = detect both, so the other hand can't be mistaken for this one
         min_hand_detection_confidence=0.6,
         min_tracking_confidence=0.5,
-    ))
+    )))
 
     state = AppState(show_preview=not use_ui and not args.no_preview, hand=hand)
     start_hotkey(state)
