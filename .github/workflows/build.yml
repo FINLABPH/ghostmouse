@@ -63,12 +63,31 @@ jobs:
       - name: Platform backends
         shell: bash
         run: echo "HIDDEN=--hidden-import pynput._util.darwin --hidden-import pynput._util.darwin_vks --hidden-import pynput._util.win32 --hidden-import pynput._util.win32_vks --hidden-import pynput._util.xorg --hidden-import pynput._util.xorg_keysyms --hidden-import pynput._util.uinput --hidden-import pynput.mouse._darwin --hidden-import pynput.mouse._win32 --hidden-import pynput.mouse._xorg --hidden-import pynput.mouse._dummy --hidden-import pynput.keyboard._darwin --hidden-import pynput.keyboard._win32 --hidden-import pynput.keyboard._xorg --hidden-import pynput.keyboard._dummy --hidden-import pynput.keyboard._uinput --hidden-import pystray._win32 --hidden-import pystray._xorg --hidden-import pystray._darwin --hidden-import pystray._appindicator --hidden-import pystray._gtk --hidden-import pystray._dummy --hidden-import pystray._util" >> "$GITHUB_ENV"
+      # VERSION in hand_mouse.py (for the update check) + Windows file version info
+      - name: Version
+        shell: bash
+        run: python installer/stamp_version.py "1.0.${{ github.run_number }}"
       - name: Build (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           pyinstaller --onefile --windowed --name HandMouse --collect-all mediapipe $HIDDEN \
+            --icon assets/icon.ico --version-file version_info.txt \
             --add-data "hand_landmarker.task;." hand_mouse.py
+      - name: Installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Inno Setup 6 is preinstalled on the Windows runner images; install it if not.
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc /Qp "/DAppVersion=1.0.${{ github.run_number }}" installer\GhostMouse.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-Item GhostMouse-Setup.exe
       - name: Build (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -86,7 +105,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           pyinstaller --windowed --name HandMouse --collect-all mediapipe $HIDDEN \
-            --exclude-module jax --exclude-module jaxlib \
+            --exclude-module jax --exclude-module jaxlib --icon assets/icon.icns \
             --osx-bundle-identifier com.handmouse.app \
             --add-data "hand_landmarker.task:." hand_mouse.py
           /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Ghost Mouse uses the camera to track your hand.'" dist/HandMouse.app/Contents/Info.plist
@@ -101,7 +120,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
-          path: ${{ matrix.name }}.*
+          path: |
+            ${{ matrix.name }}.*
+            GhostMouse-Setup.exe
 
   release:
     needs: build
@@ -120,7 +141,7 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           name: Ghost Mouse v1.0.${{ github.run_number }}
           target_commitish: ${{ github.sha }}
-          body: Download the file for your computer below. See the README for first-run steps.
+          body: "Download the file for your computer below. Windows: GhostMouse-Setup.exe (installer, recommended) or HandMouse-Windows.zip (portable). See the README for first-run steps."
           files: out/*
 
   # Intel Macs: separate so a slow or failing build never holds up the other downloads.
@@ -153,8 +174,9 @@ jobs:
           python -c "import urllib.request; urllib.request.urlretrieve('https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task','hand_landmarker.task')"
       - name: Build
         run: |
+          python installer/stamp_version.py "1.0.${{ github.run_number }}"
           pyinstaller --windowed --name HandMouse --collect-all mediapipe $HIDDEN \
-            --exclude-module jax --exclude-module jaxlib \
+            --exclude-module jax --exclude-module jaxlib --icon assets/icon.icns \
             --osx-bundle-identifier com.handmouse.app \
             --add-data "hand_landmarker.task:." hand_mouse.py
           /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Ghost Mouse uses the camera to track your hand.'" dist/HandMouse.app/Contents/Info.plist
