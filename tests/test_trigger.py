@@ -13,7 +13,7 @@ class C:
 m=types.ModuleType("pynput.mouse"); m.Controller=C; m.Button=types.SimpleNamespace(left="L",right="R")
 sys.modules["pynput"]=types.ModuleType("pynput"); sys.modules["pynput.mouse"]=m
 import os
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root
 import hand_mouse as hm
 raw=[]
 hm.send_relative = lambda dx,dy: raw.append((dx,dy))

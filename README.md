@@ -46,11 +46,12 @@ On macOS, closing the window quits.
 | Gesture | Action |
 |---|---|
 | Open hand, move it | Move the cursor like a trackpad: slow small moves are precise, a quick flick crosses the screen |
-| Thumb + index pinch | Left click; hold to drag; pinch twice fast to double-click |
+| Thumb + index pinch | Left click; hold to drag; pinch twice fast to double-click (the second pinch snaps back onto the first one's spot, so a little hand wobble doesn't break it). While dragging, slow moves are extra fine for selecting text; a quick move still goes far |
 | Thumb + middle pinch | Right click |
-| Peace sign (index + middle up) | Scroll like a joystick: tilt your hand a little up or down and hold. Further = faster |
+| Peace sign (index + middle up) | Scroll like a joystick: tilt your hand a little up or down and hold. Further = faster. Move it left or right to scroll sideways (wide spreadsheets); a scroll sticks to the direction it started in until you come back to the middle |
 | Fist | Freeze the cursor so you can move your hand back to a comfy spot |
 | Hand at the left/right edge of the camera view | Cursor keeps gliding that way, e.g. onto your other monitor |
+| Your other hand on the keyboard | Works together with the gestures: Ctrl + pinch opens a link in a new tab (Cmd on a Mac), Ctrl + scroll zooms, Shift + pinch extends a selection |
 
 Keep your hand low and relaxed: it doesn't need to point at the screen. Movement is measured
 relative to your hand's size, so it feels the same whether you sit close to the camera or far away.

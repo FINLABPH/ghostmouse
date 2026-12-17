@@ -12,7 +12,7 @@ class C:
 m=types.ModuleType("pynput.mouse"); m.Controller=C; m.Button=types.SimpleNamespace(left="L",right="R")
 sys.modules["pynput"]=types.ModuleType("pynput"); sys.modules["pynput.mouse"]=m
 import os
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root
 import hand_mouse as hm
 P=types.SimpleNamespace
 def hand(cx=0.5,cy=0.5,s=0.1,tip=(0,0),thumb_to_tip=None):
