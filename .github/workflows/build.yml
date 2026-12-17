@@ -48,6 +48,8 @@ jobs:
       - name: Tests (Linux)
         if: runner.os == 'Linux'
         run: |
+          # mediapipe's native library needs EGL/GLES even without a display
+          sudo apt-get install -y -q libegl1 libgles2 >/dev/null
           fail=0
           for t in tests/test_*.py; do
             [ "$t" = tests/test_ui.py ] && continue
