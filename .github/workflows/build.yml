@@ -76,6 +76,7 @@ jobs:
             --add-data "hand_landmarker.task;." hand_mouse.py
       - name: Installer (Windows)
         if: runner.os == 'Windows'
+        continue-on-error: true   # never let the installer block the zip download
         shell: pwsh
         run: |
           # Inno Setup 6 is preinstalled on the Windows runner images; install it if not.
