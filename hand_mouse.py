@@ -53,6 +53,7 @@ INDEX_MCP, INDEX_PIP, INDEX_TIP = 5, 6, 8
 MIDDLE_MCP, MIDDLE_PIP, MIDDLE_TIP = 9, 10, 12
 RING_PIP, RING_TIP = 14, 16
 PINKY_PIP, PINKY_TIP = 18, 20
+FINGERS = ((INDEX_TIP, INDEX_PIP), (MIDDLE_TIP, MIDDLE_PIP), (RING_TIP, RING_PIP), (PINKY_TIP, PINKY_PIP))
 
 
 # ---------------------------------------------------------------- platform helpers
@@ -361,6 +362,8 @@ class GestureMouse:
     TRIG_OFF = 0.45     # ...and this far = button up
     EDGE = 0.10         # hand this close to the camera's edge keeps the cursor gliding that way
     GLIDE = 1.2         # glide speed at the very edge, in main-screen widths per second
+    DEADBAND = 0.0025   # hand movement (about this fraction of the frame width) ignored when still
+    SPIKE = 0.015       # a sudden one-frame jump bigger than this (fraction of frame height) waits a frame
 
     def __init__(self, screen_w, screen_h, margin=0.18, scroll_speed=1.0, speed=1.0, mode="relative",
                  bounds=None, pointer="hand", style="pinch", game=False):
@@ -382,6 +385,7 @@ class GestureMouse:
         self.cx = self.cy = None   # cursor position we are steering (floats, keeps sub-pixel motion)
         self.last_set = None       # last position we gave the OS, to notice the real mouse being used
         self.prev_h = None         # previous filtered hand position (relative mode)
+        self.raw_h = None          # last accepted raw hand position (spike check)
         self.scroll_acc = 0.0
         self.last_t = None
         self.released_at = -1.0
@@ -396,8 +400,8 @@ class GestureMouse:
         self.prev_h = None
         self.rx = self.ry = 0.0
         self.aspect = 1.0  # camera width / height, so distances aren't squashed sideways
-        self.fx, self.fy = OneEuro(), OneEuro()
         self.left_down = False
+        self.left_count = 0          # frames the left button has wanted to change (debounce)
         self.left_since = 0.0
         self.right_pinched = False
         self.right_count = 0
@@ -417,6 +421,7 @@ class GestureMouse:
             self.right_down = False
         self.right_pinched = False
         self.right_count = 0
+        self.left_count = self.right_conf = 0
         self.pose, self.pose_count = None, 0
         self.scroll_ref = None
         self.scroll_acc = 0.0
@@ -442,6 +447,14 @@ class GestureMouse:
         ny = min(max((y - m) / (1 - 2 * m), 0.0), 1.0)
         return self.bx + nx * (self.bw - 1), self.by + ny * (self.bh - 1)
 
+    def _clearly(self, lm, fingers, straight):
+        """All these fingers clearly straight (or clearly bent). Entering a pose needs this;
+        staying in it only the usual test, so a relaxed or tilted hand, whose fingers are
+        half-way, doesn't fall into scrolling or the fist."""
+        k = 1.2 if straight else 0.95
+        return all((self._dist(lm[t], lm[WRIST]) > self._dist(lm[p], lm[WRIST]) * k) == straight
+                   for t, p in fingers)
+
     def _release_left(self):
         if self.left_down:
             self.mouse.release(Button.left)
@@ -463,6 +476,7 @@ class GestureMouse:
         mid = extended(MIDDLE_TIP, MIDDLE_PIP)
         ring = extended(RING_TIP, RING_PIP)
         pinky = extended(PINKY_TIP, PINKY_PIP)
+        clearly = lambda fingers, straight: self._clearly(lm, fingers, straight)  # noqa: E731
 
         # Track the knuckles rather than a fingertip: they barely move when you pinch.
         ax = (lm[INDEX_MCP].x + lm[MIDDLE_MCP].x) / 2
@@ -473,17 +487,21 @@ class GestureMouse:
 
         # --- classify the hand pose
         curled = not (idx or mid or ring or pinky)
+        if not (self.pose == "fist" and self.pose_count >= self.CONFIRM):
+            curled = curled and clearly(FINGERS, False)
+        # In a fist the thumb often rests near the curled index tip; it only counts as a
+        # pinch if the index tip reaches out past its knuckle towards the thumb.
+        reaching = d(lm[INDEX_TIP], lm[WRIST]) > d(lm[INDEX_MCP], lm[WRIST])
         if self.left_down:
             # mid-drag: only a clearly opened pinch may turn into a fist
             is_fist = curled and pinch_l > self.PINCH_OFF
         else:
-            # In a fist the thumb often rests near the curled index tip; it only counts as a
-            # pinch if the index tip reaches out past its knuckle towards the thumb.
-            reaching = d(lm[INDEX_TIP], lm[WRIST]) > d(lm[INDEX_MCP], lm[WRIST])
             is_fist = curled and not (pinch_l <= self.PINCH_OFF and reaching)
         if is_fist:
             pose = "fist"
-        elif idx and mid and not ring and not pinky and not self.left_down and pinch_l > self.PINCH_OFF:
+        elif (idx and mid and not ring and not pinky and not self.left_down and pinch_l > self.PINCH_OFF
+              and ((self.pose == "scroll" and self.pose_count >= self.CONFIRM)
+                   or (clearly(FINGERS[:2], True) and clearly(FINGERS[2:], False)))):
             pose = "scroll"
         else:
             pose = "hand"
@@ -497,7 +515,7 @@ class GestureMouse:
         # --- fist: clutch (cursor frozen)
         if pose == "fist":
             self._release_left()
-            self.right_pinched, self.right_count = False, 0
+            self.right_pinched, self.right_count, self.left_count = False, 0, 0
             self.fx.reset()
             self.fy.reset()
             self.scroll_ref = None
@@ -508,28 +526,39 @@ class GestureMouse:
 
         # --- scroll: index + middle up, ring + pinky down, no pinch
         if pose == "scroll":
-            self.right_pinched, self.right_count = False, 0
+            self.right_pinched, self.right_count, self.left_count = False, 0, 0
             self._scroll_joystick(ay, dt)
             return
         self.scroll_ref = None
 
         # --- left click / drag (thumb + index). Not while a right pinch is held, and only if
-        # the thumb is nearer the index than the middle finger.
-        if (not self.left_down and not self.right_pinched
-                and pinch_l < self.PINCH_ON and pinch_l < pinch_r):
-            self.mouse.press(Button.left)
-            self.left_down = True
-            self.left_since = now
-        elif self.left_down and pinch_l > self.PINCH_OFF:
-            self._release_left()
-            self.released_at = now
+        # the thumb is nearer the index than the middle finger. Pressing and letting go both
+        # need two frames in a row (a drag three): one noisy frame, or a hand curling into a
+        # fist (which passes the thumb by the index tip), must not click or drop a drag.
+        if not self.left_down:
+            want = (not self.right_pinched and pinch_l < self.PINCH_ON and pinch_l < pinch_r
+                    and reaching)
+        else:
+            want = pinch_l > self.PINCH_OFF
+        self.left_count = self.left_count + 1 if want else 0
+        dragging = self.left_down and now - self.left_since > self.CLICK_FREEZE
+        if self.left_count >= self.CONFIRM + dragging:
+            self.left_count = 0
+            if not self.left_down:
+                self.mouse.press(Button.left)
+                self.left_down = True
+                self.left_since = now
+            else:
+                self._release_left()
+                self.released_at = now
 
         # --- right click (thumb + middle), only when not left-pinching. The thumb must be
         # clearly nearer the middle tip than the index tip for a couple of frames, so closing
         # a left pinch (which passes the middle finger) doesn't right-click by accident.
         if not self.left_down:
             if not self.right_pinched:
-                if pinch_r < self.PINCH_ON and pinch_r < 0.8 * pinch_l:
+                if (pinch_r < self.PINCH_ON and pinch_r < 0.8 * pinch_l
+                        and d(lm[MIDDLE_TIP], lm[WRIST]) > d(lm[MIDDLE_MCP], lm[WRIST])):
                     self.right_count += 1
                     if self.right_count >= self.CONFIRM:
                         self.mouse.click(Button.right)
@@ -544,7 +573,8 @@ class GestureMouse:
         # also hold briefly after letting go, so the fingers springing open don't nudge the
         # cursor (and a double-click lands on the same spot)
         just_released = now - self.released_at < self.CLICK_FREEZE
-        hold = frozen or just_released or self.right_pinched or self.right_count > 0
+        hold = (frozen or just_released or self.right_pinched or self.right_count > 0
+                or self.left_count > 0)  # ...or while a press / let-go is being confirmed
         if self.pointer == "finger":
             px, py = lm[INDEX_TIP].x, lm[INDEX_TIP].y
             # the index tip moves as the thumb comes in to click: stop before that
@@ -576,9 +606,12 @@ class GestureMouse:
           fist ............................... freeze the cursor"""
         d = self._dist
         thumb = min(d(lm[THUMB_TIP], lm[INDEX_PIP]), d(lm[THUMB_TIP], lm[INDEX_MCP])) / size
-        if not (idx or mid or ring or pinky):
+        clearly = lambda fingers, straight: self._clearly(lm, fingers, straight)  # noqa: E731
+        held = self.pose_count >= self.CONFIRM
+        if not (idx or mid or ring or pinky) and ((self.pose == "fist" and held) or clearly(FINGERS, False)):
             pose = "fist"
-        elif idx and pinky and not mid and not ring:
+        elif idx and pinky and not mid and not ring and ((self.pose == "scroll" and held) or (
+                clearly(FINGERS[::3], True) and clearly(FINGERS[1:3], False))):
             pose = "scroll"
         else:
             pose = "aim"
@@ -603,15 +636,23 @@ class GestureMouse:
             return
         self.scroll_ref = None
 
-        # left button: thumb pressed against the side of the index finger
-        if not self.left_down and thumb < self.TRIG_ON:
-            self.mouse.press(Button.left)
-            self.left_down, self.left_since = True, now
-        elif self.left_down and thumb > self.TRIG_OFF:
-            self._release_left()
-            self.released_at = now
+        # left button: thumb pressed against the side of the straight index finger, two frames
+        # in a row (curling into a fist folds the thumb over the index too: that's no shot)
+        if not self.left_down:
+            want = thumb < self.TRIG_ON and clearly(FINGERS[:1], True)
+        else:
+            want = thumb > self.TRIG_OFF
+        self.left_count = self.left_count + 1 if want else 0
+        if self.left_count >= self.CONFIRM:
+            self.left_count = 0
+            if not self.left_down:
+                self.mouse.press(Button.left)
+                self.left_down, self.left_since = True, now
+            else:
+                self._release_left()
+                self.released_at = now
         # right button: middle finger raised next to the index (2 frames to confirm)
-        want_right = idx and mid and not ring and not pinky
+        want_right = idx and mid and not ring and not pinky and (self.right_down or clearly(FINGERS[1:2], True))
         self.right_conf = self.right_conf + 1 if want_right != self.right_down else 0
         if self.right_conf >= self.CONFIRM:
             (self.mouse.press if want_right else self.mouse.release)(Button.right)
@@ -668,13 +709,31 @@ class GestureMouse:
         Slow, small movements are precise; a quick flick crosses the screen. The hand can
         stay low and relaxed anywhere in view. Holding it at the edge of the camera's view
         keeps the cursor gliding that way (e.g. onto another monitor)."""
+        # A lone jump (the tracker misplacing the hand for one frame) is held back a frame: if
+        # the hand really is there it's taken on the next frame, otherwise it never shows.
+        if self.prev_h is None or self.resume or self.raw_h is None:
+            self.raw_h, self.raw_v, self.spike_wait = (ax, ay), 0.0, False
+        else:
+            jump = math.hypot((ax - self.raw_h[0]) * self.aspect, ay - self.raw_h[1])
+            if jump > self.SPIKE and self.raw_v < self.SPIKE / 2 and not self.spike_wait:
+                self.spike_wait = True
+                ax, ay = self.raw_h
+            else:
+                self.raw_h, self.raw_v, self.spike_wait = (ax, ay), jump, False
         # Filter in a pixel-like scale so the One Euro settings behave as in absolute mode.
         hx, hy = self.fx(ax * self.sw, now), self.fy(ay * self.sh, now)
         if self.prev_h is None or self.resume:
-            self.prev_h = (hx, hy)
+            self.prev_h = self.band = (hx, hy)
             self.resume = False
             self._sync_cursor()
             return
+        # Rubber band: the hand must pull this anchor further than the tracking noise before
+        # the cursor moves, so a hand held still leaves the cursor still.
+        ex, ey = hx - self.band[0], hy - self.band[1]
+        e, r = math.hypot(ex, ey), self.DEADBAND * self.sw
+        if e > r:
+            self.band = (hx - ex * r / e, hy - ey * r / e)
+        hx, hy = self.band
         dx, dy = hx - self.prev_h[0], hy - self.prev_h[1]
         self.prev_h = (hx, hy)
         if hold:

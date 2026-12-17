@@ -47,6 +47,13 @@ jobs:
           fi
           python -c "import cv2, mediapipe; print('cv2', cv2.__version__, 'mediapipe', mediapipe.__version__)"
           python -c "import urllib.request; urllib.request.urlretrieve('https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task','hand_landmarker.task')"
+      # Gesture engine tests with simulated hands (no camera or display needed).
+      - name: Tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          fail=0
+          for t in tests/test_*.py; do echo "== $t"; python "$t" || fail=1; done
+          exit $fail
       # pynput and pystray pick their platform backend at runtime, so PyInstaller can't see
       # them (and on a CI runner with no display their hooks fail). Name them explicitly.
       - name: Platform backends
