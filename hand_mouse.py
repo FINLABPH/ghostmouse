@@ -410,15 +410,6 @@ class GestureMouse:
         self.last_t = None
         self.released_at = -1.0
         self.gliding = False
-        self.set_game(game)
-
-    def set_game(self, on):
-        """Game mode: raw relative mouse movement (games that read raw input ignore cursor
-        jumps), a fixed gain with no acceleration, and lighter smoothing for less lag."""
-        self.game = bool(on) and RAW_MOUSE
-        self.fx, self.fy = (OneEuro(2.5, 0.05), OneEuro(2.5, 0.05)) if self.game else (OneEuro(), OneEuro())
-        self.prev_h = None
-        self.rx = self.ry = 0.0
         self.aspect = 1.0  # camera width / height, so distances aren't squashed sideways
         self.left_down = False
         self.left_count = 0          # frames the left button has wanted to change (debounce)
@@ -436,6 +427,15 @@ class GestureMouse:
         self.resume = False          # re-anchor the cursor on the next move
         self.last_seen = None
         self.state = "no hand"
+        self.set_game(game)
+
+    def set_game(self, on):
+        """Game mode: raw relative mouse movement (games that read raw input ignore cursor
+        jumps), a fixed gain with no acceleration, and lighter smoothing for less lag."""
+        self.game = bool(on) and RAW_MOUSE
+        self.fx, self.fy = (OneEuro(2.5, 0.05), OneEuro(2.5, 0.05)) if self.game else (OneEuro(), OneEuro())
+        self.prev_h = None
+        self.rx = self.ry = 0.0
 
     def release_all(self):
         if self.left_down:
