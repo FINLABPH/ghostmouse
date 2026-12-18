@@ -155,6 +155,15 @@ def panel_text():
     return " | ".join(t for t in on_ui(lambda: walk(uis[0].calib)) if t)
 
 
+def status(ui):
+    return on_ui(ui.status_info)
+
+
+def settings_tab(ui):
+    on_ui(lambda: ui.show_tab("settings"))
+    time.sleep(0.2)
+
+
 def setup_open(ui):
     return ui.state.calibrating and on_ui(lambda: ui.calib.winfo_ismapped()) and "Skip" in panel_text()
 
@@ -200,6 +209,19 @@ def driver_normal():
     time.sleep(1.0)
     b = mouse.position
     check(f"hand moves the cursor {a} -> {b}", b[0] > a[0] + 100)
+    pos["x"] = 0.5
+    time.sleep(0.6)
+    check(f"status pill says Tracking, guide lights 'move' ({status(ui)})",
+          status(ui)[0] == "Tracking" and ui._guide_lit == 0)
+    log = record_clicks(ui)
+    pos.update(pose="pinch_l", g=0.0)
+    time.sleep(0.6)
+    check(f"pinching: pill shows the click, guide lights the click row ({status(ui)})",
+          status(ui)[0] in ("Click", "Dragging") and ui._guide_lit == 1)
+    shot("ui_clicking.png")
+    pos.update(pose="open")
+    time.sleep(0.5)
+    check("...and the click went through", ("press", hm.Button.left) in log)
     w, h = size(ui)
     check(f"window fits a 1366x768 screen ({w}x{h})", w <= 1366 and h <= 700)
     for _ in range(50):  # the update check starts 3 s after the window
@@ -223,6 +245,8 @@ def driver_normal():
     on_ui(lambda: (ui.upd_var.set(False), ui.set_update_check(False)))
     check("turning update checks off hides it", not on_ui(lambda: ui.update_link.winfo_ismapped())
           and st.update_tag is None and json.load(open(hm.SETTINGS_PATH)).get("update_check") is False)
+    time.sleep(0.2)
+    w0, h0 = size(ui)
     ui.post("hand", "Left")
     time.sleep(1.0)
     shot("ui_left.png")
@@ -243,7 +267,16 @@ def driver_normal():
     time.sleep(1.0)
     check("Ctrl+Alt+H pauses; button says Resume", st.paused and ui.pause_btn.cget("text") == "Resume")
     check("camera off while paused", cams["released"] >= 1 and st.frame is None)
+    time.sleep(0.3)
+    check(f"pill says Paused, window keeps its size ({status(ui)}, {size(ui)})",
+          status(ui)[0] == "Paused" and size(ui) == (w0, h0))
     shot("ui_paused.png")
+    on_ui(lambda: ui.root.event_generate("<space>"))
+    time.sleep(1.2)
+    check("Space in the window resumes", not st.paused)
+    on_ui(lambda: ui.root.event_generate("<space>"))
+    time.sleep(0.5)
+    check("...and pauses", st.paused)
     ui.root.after(0, ui.toggle_pause)
     time.sleep(1.2)
     check("Resume button works and camera reopens", not st.paused and cams["open"] >= 2)
@@ -252,9 +285,29 @@ def driver_normal():
     check("tray speed change updates app + slider + saved",
           ui.gm.speed == 2.0 and abs(ui.speed_var.get() - 2.0) < 1e-6
           and json.load(open(hm.SETTINGS_PATH)).get("speed") == 2.0)
+    settings_tab(ui)
+    shot("ui_settings.png")
+    on_ui(lambda: ui.show_tab("gestures"))
+    check(f"settings tab: same window size ({size(ui)})", size(ui) == (w0, h0))
+    on_ui(lambda: ui.set_indicator(True))
+    time.sleep(0.5)
+    b = ui.badge
+    check("status badge: on, saved, always on top, no window frame",
+          b is not None and on_ui(lambda: b.top.winfo_ismapped())
+          and json.load(open(hm.SETTINGS_PATH)).get("indicator") is True
+          and on_ui(lambda: bool(b.top.attributes("-topmost")) and bool(b.top.overrideredirect())))
     ui.root.after(0, ui.on_close)
     time.sleep(0.8)
     check("closing the window hides it to the tray", ui.root.state() == "withdrawn" and not st.quit)
+    pos["x"] = 0.5
+    time.sleep(0.5)
+    check(f"badge keeps showing what the hand does while hidden ({b.drawn})",
+          on_ui(lambda: b.top.winfo_ismapped()) and b.drawn and b.drawn[0] == "Tracking")
+    shot("ui_badge.png")
+    ui.post("indicator", False)
+    time.sleep(0.4)
+    check("badge off (from the tray) hides it", not on_ui(lambda: b.top.winfo_ismapped())
+          and json.load(open(hm.SETTINGS_PATH)).get("indicator") is False)
     check("stops making camera pictures while hidden", st.publish is False)
     d = mouse.position
     pos["x"] = 0.4
@@ -328,6 +381,7 @@ def driver_calib():
     time.sleep(0.4)
     check(f"mouse control back, and the user's loose pinch now clicks {log}",
           ("press", hm.Button.left) in log and ("release", hm.Button.left) in log)
+    settings_tab(ui)
     press("Calibrate", ui.side)
     check("Calibrate button reopens setup (no tour)", setup_open(ui) and "Quick tour" not in panel_text())
     shot("cal_6_manual.png")
@@ -338,6 +392,7 @@ def driver_calib():
           and json.load(open(hm.SETTINGS_PATH)).get("calibration") is None
           and ui.fit_label.cget("text") == "default settings")
     # a pinch that never closes: refused, defaults kept
+    settings_tab(ui)
     press("Calibrate", ui.side)
     press("Start")
     time.sleep(2.6)
@@ -350,6 +405,7 @@ def driver_calib():
     # paused + Calibrate: camera comes on for it, and goes off again after
     ui.root.after(0, ui.toggle_pause)
     time.sleep(0.8)
+    settings_tab(ui)
     press("Calibrate", ui.side)
     time.sleep(0.8)
     check("Calibrate while paused turns the camera on", not st.paused and st.frame is not None)
@@ -360,6 +416,7 @@ def driver_calib():
     ui.post("style", "trigger")
     time.sleep(0.8)
     shot("cal_7_trigger.png")
+    settings_tab(ui)
     press("Calibrate", ui.side)
     press("Start")
     check("trigger style: finger-gun steps", "Relax your hand" in panel_text() and ui.cal.steps[-1] == "thumb_down")
