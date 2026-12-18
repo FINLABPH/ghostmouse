@@ -21,6 +21,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -244,23 +245,36 @@ class FrameGrabber:
     the camera keeps running, so going back to 0 is instant."""
 
     def __init__(self, cap):
-        import threading
         self.cap = cap
         self.cond = threading.Condition()
         self.frame, self.seq, self.stopped = None, 0, False
+        self._done = self._orphan = False  # thread finished / must close the camera itself
         self.t = self.frame_t = 0.0  # when the newest / the last handed-out frame arrived
         self.idle = 0.0
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
     def _run(self):
+        try:
+            self._loop()
+        finally:
+            with self.cond:
+                self._done = True
+                orphan = self._orphan
+            if orphan:  # release() gave up waiting for us: close the camera now it's safe
+                self.cap.release()
+
+    def _loop(self):
         grab = getattr(self.cap, "grab", None)
         while not self.stopped:
-            if self.idle and grab is not None and time.monotonic() - self.t < self.idle:
-                if not grab():  # take the frame off the camera without decoding it
-                    time.sleep(0.01)
-                continue
-            ok, frame = self.cap.read()
+            try:
+                if self.idle and grab is not None and time.monotonic() - self.t < self.idle:
+                    if not grab():  # take the frame off the camera without decoding it
+                        time.sleep(0.01)
+                    continue
+                ok, frame = self.cap.read()
+            except Exception:  # noqa: BLE001 - a driver hiccup (cv2.error): just try again
+                ok, frame = False, None
             if ok and frame is not None:
                 with self.cond:
                     self.frame, self.seq, self.t = frame, self.seq + 1, time.monotonic()
@@ -282,6 +296,12 @@ class FrameGrabber:
         with self.cond:
             self.cond.notify_all()
         self.thread.join(timeout=1.0)
+        with self.cond:
+            if not self._done:
+                # Still stuck inside a camera read (some drivers hang when the camera is
+                # unplugged). Closing it under the read can crash; the thread closes it after.
+                self._orphan = True
+                return
         self.cap.release()
 
 
@@ -388,6 +408,9 @@ class GestureMouse:
     def __init__(self, screen_w, screen_h, margin=0.18, scroll_speed=1.0, speed=1.0, mode="relative",
                  bounds=None, pointer="hand", style="pinch", game=False):
         self.mouse = Controller()
+        # The tracker thread runs update(); the window / tray change settings and let go of
+        # buttons from other threads. Everything that touches the gesture state holds this.
+        self.lock = threading.RLock()
         self.sw, self.sh = screen_w, screen_h   # main screen: sets the feel of the movement
         # area the cursor may go: all monitors (x, y, w, h); a left/upper monitor is negative
         self.bx, self.by, self.bw, self.bh = bounds or (0, 0, screen_w, screen_h)
@@ -432,12 +455,33 @@ class GestureMouse:
     def set_game(self, on):
         """Game mode: raw relative mouse movement (games that read raw input ignore cursor
         jumps), a fixed gain with no acceleration, and lighter smoothing for less lag."""
+        with self.lock:
+            self._set_game(on)
+
+    def _set_game(self, on):
         self.game = bool(on) and RAW_MOUSE
         self.fx, self.fy = (OneEuro(2.5, 0.05), OneEuro(2.5, 0.05)) if self.game else (OneEuro(), OneEuro())
         self.prev_h = None
         self.rx = self.ry = 0.0
 
+    def configure(self, **changes):
+        """Change settings (style, pointer, ...) from another thread: buttons are let go first,
+        never in the middle of the tracker's update."""
+        with self.lock:
+            self.release_all()
+            for k, v in changes.items():
+                setattr(self, k, v)
+
+    def set_bounds(self, bounds):
+        """Area the cursor may go (all monitors), e.g. after a monitor was plugged in."""
+        with self.lock:
+            self.bx, self.by, self.bw, self.bh = bounds
+
     def release_all(self):
+        with self.lock:
+            self._release_all()
+
+    def _release_all(self):
         if self.left_down:
             self.mouse.release(Button.left)
             self.left_down = False
@@ -458,8 +502,9 @@ class GestureMouse:
         """Call on frames where the hand isn't detected."""
         if self.last_seen is not None and now - self.last_seen <= self.LOST_GRACE:
             return  # brief tracking dropout: keep buttons and state as they are
-        self.release_all()
-        self.state = "no hand"
+        with self.lock:
+            self._release_all()
+            self.state = "no hand"
 
     def _dist(self, a, b):
         return math.hypot((a.x - b.x) * self.aspect, a.y - b.y)
@@ -498,6 +543,10 @@ class GestureMouse:
             self.left_down = False
 
     def update(self, lm, now):
+        with self.lock:
+            self._update(lm, now)
+
+    def _update(self, lm, now):
         self.last_seen = now
         dt = min(max(now - self.last_t, 1e-3), 0.2) if self.last_t is not None else 1 / 30
         self.last_t = now
@@ -929,8 +978,10 @@ def acquire_single_instance():
     global _instance_lock
     if sys.platform == "win32":
         import ctypes
-        _instance_lock = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\GhostMouseSingleInstance")
-        return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+        # use_last_error: ctypes' own calls can overwrite GetLastError() before we read it
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _instance_lock = k32.CreateMutexW(None, False, "Local\\GhostMouseSingleInstance")
+        return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
     import fcntl
     path = os.path.join(tempfile.gettempdir(), f"ghostmouse-{os.getuid()}.lock")
     _instance_lock = open(path, "w")
@@ -1009,29 +1060,55 @@ SCROLL_SPEEDS = {"Slow": 0.5, "Normal": 1.0, "Fast": 2.0}
 def load_settings():
     import json
     try:
-        with open(SETTINGS_PATH) as f:
+        with open(SETTINGS_PATH, encoding="utf-8-sig") as f:  # -sig: saved by Notepad
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def setting_number(value, table, default=1.0):
-    """Settings may hold a preset name ("Fast") or a number from the slider."""
+SPEED_RANGE = (0.4, 2.5)   # the window's sliders
+SCROLL_RANGE = (0.3, 3.0)
+
+
+def setting_number(value, table, default=1.0, lo=None, hi=None):
+    """Settings may hold a preset name ("Fast") or a number from the slider. A number from a
+    hand-edited file is kept within [lo, hi]; NaN / infinity give the default (they would
+    stop the cursor or crash the tracker)."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
-    return table.get(value, default)
+        v = float(value)
+        if not math.isfinite(v):
+            return default
+        return min(max(v, lo if lo is not None else v), hi if hi is not None else v)
+    try:
+        return table.get(value, default)
+    except TypeError:  # unhashable (a list, ...)
+        return default
 
 
 def save_settings(**changes):
     import json
     data = load_settings()
     data.update(changes)
+    # Write a temp file and swap it in: a crash, power cut or full disk halfway through
+    # leaves the old settings (and calibration) intact instead of a broken file.
+    tmp = SETTINGS_PATH + ".tmp"
     try:
-        with open(SETTINGS_PATH, "w") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-    except OSError as e:
+        try:
+            os.replace(tmp, SETTINGS_PATH)
+        except PermissionError:
+            # Windows: the file is briefly held open (antivirus, backup, sync): write in place.
+            with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            os.remove(tmp)
+    except (OSError, TypeError, ValueError) as e:
         print(f"Could not save settings: {e}", file=sys.stderr)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------- update check
@@ -1302,6 +1379,7 @@ class AppState:
         self.calibrating = False  # the window is calibrating: no mouse control
         self.measure = None       # latest GestureMouse.measure() of the hand (+ "t"), for calibration
         self.update_tag = None    # newer release to offer in the tray menu, set by the window
+        self.error = None         # why tracking stopped, if it stopped because of an error
         self.on_change = lambda: None  # set by the UI/tray to refresh their display
 
     def toggle_pause(self):
@@ -1309,10 +1387,22 @@ class AppState:
         self.on_change()
 
 
-def start_hotkey(state):
+def _win_ctrl_alt_down():
+    """Windows: are Ctrl and Alt really held right now?"""
+    import ctypes
+    u = ctypes.windll.user32
+    return bool(u.GetAsyncKeyState(0x11) & 0x8000) and bool(u.GetAsyncKeyState(0x12) & 0x8000)
+
+
+def start_hotkey(state, mods_down=None):
     """Ctrl+Alt+H pauses/resumes from anywhere, even if hand control misbehaves.
     Matches the physical H key: with Ctrl held, many systems report it as a control
-    character rather than "h", which pynput's GlobalHotKeys doesn't always recognise."""
+    character rather than "h", which pynput's GlobalHotKeys doesn't always recognise.
+    mods_down() (default on Windows: ask the OS) double-checks Ctrl and Alt are really held:
+    after Ctrl+Alt+Del or locking the screen their key-up never reaches us, and every "h"
+    typed afterwards would otherwise toggle pause."""
+    if mods_down is None and sys.platform == "win32":
+        mods_down = _win_ctrl_alt_down
     try:
         from pynput import keyboard
     except Exception as e:  # noqa: BLE001 - the app still works without it
@@ -1330,10 +1420,19 @@ def start_hotkey(state):
             return True
         return getattr(key, "vk", None) == h_vk
 
+    def really_held():
+        try:
+            return mods_down is None or mods_down()
+        except Exception:  # noqa: BLE001 - can't tell: trust what we saw
+            return True
+
     def on_press(key):
         if is_h(key):
             if "h" not in held and held & ctrl and held & alt:
-                state.toggle_pause()
+                if really_held():
+                    state.toggle_pause()
+                else:  # their key-up was swallowed (secure desktop): forget them
+                    held.difference_update(ctrl | alt)
             held.add("h")
         else:
             held.add(key)
@@ -1356,6 +1455,10 @@ WINDOW = "Ghost Mouse"
 IDLE_AFTER = 3.0      # seconds without the hand before tracking slows down to save power
 IDLE_INTERVAL = 0.1   # ...to this many seconds per frame; full speed again once a hand shows
 PREVIEW_INTERVAL = 1 / 15  # the app window's camera picture is updated at most this often
+CAMERA_TIMEOUT = 3.0  # a camera silent this long is closed and opened again
+CAMERA_RETRY = 2.0    # seconds between attempts to open a missing / busy camera
+BOUNDS_EVERY = 3.0    # seconds between checks for monitors being plugged in or rearranged
+TRACKER_MAX_ERRORS = 30  # unexpected errors in a row before tracking gives up (and says why)
 
 
 def pick_hand(result, hand):
@@ -1416,141 +1519,199 @@ def preview_picture(frame, lm, gm, fps):
 
 def run_tracker(args, state, gm, cap, landmarker, tray_mode):
     """Read the camera and drive the mouse until state.quit is set.
-    In tray mode, closing the camera window only hides it; otherwise it quits."""
+    In tray mode, closing the camera window only hides it; otherwise it quits.
+    A camera that is missing, busy or stops sending (unplugged, laptop asleep) is retried
+    every CAMERA_RETRY seconds; an unexpected error lets go of the buttons and carries on."""
     last_ts, fps, t_prev = 0, 0.0, time.monotonic()
-    seen_at = last_preview = t_prev  # last time the hand was seen / a preview picture was made
+    seen_at = last_preview = bounds_at = t_prev  # hand last seen / last preview / monitors checked
     fail_since = None
+    retry_at = 0.0  # next attempt to open the camera
+    errors = 0      # unexpected errors in a row
     window_open = close_check = False
     grab = FrameGrabber(cap) if cap is not None else None
     seq = 0
+
+    def camera_gone():
+        """No camera: let go of everything and say so (status line / tray)."""
+        gm.release_all()
+        state.frame = None
+        if gm.state != "no camera":
+            gm.state = "no camera"
+            print(f"Camera {args.camera} not available; trying again every {CAMERA_RETRY:.0f} s.",
+                  file=sys.stderr)
+            state.on_change()
+
+    def blank_window(text):
+        """Window mode: a window with a message, so "p" can resume and "q" can quit.
+        Returns False if the user asked to quit."""
+        nonlocal window_open
+        blank = np.zeros((480, 640, 3), np.uint8)
+        cv2.putText(blank, text, (40, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 165, 255), 2)
+        cv2.imshow(WINDOW, blank)
+        window_open = True
+        key = cv2.waitKey(100) & 0xFF
+        if key in (ord("q"), 27):
+            return False
+        if key == ord("p"):
+            state.toggle_pause()
+        return True
+
     try:
         while not state.quit:
-            # Paused: let go of the camera so its light turns off.
-            if state.paused:
-                gm.release_all()
-                if grab is not None:
-                    grab.release()
-                    grab = cap = None
-                state.frame = None
-                if not tray_mode and state.show_preview:
-                    # Window mode: keep a window up so "p" can resume and "q" can quit.
-                    blank = np.zeros((480, 640, 3), np.uint8)
-                    cv2.putText(blank, "PAUSED - press p to resume", (60, 240),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 165, 255), 2)
-                    cv2.imshow(WINDOW, blank)
-                    window_open = True
-                    key = cv2.waitKey(100) & 0xFF
-                    if key in (ord("q"), 27):
-                        break
-                    if key == ord("p"):
-                        state.toggle_pause()
+            try:
+                # Paused: let go of the camera so its light turns off.
+                if state.paused:
+                    gm.release_all()
+                    if grab is not None:
+                        grab.release()
+                        grab = cap = None
+                    state.frame = None
+                    retry_at = 0.0  # on resume, try the camera straight away
+                    if not tray_mode and state.show_preview:
+                        if not blank_window("PAUSED - press p to resume"):
+                            break
+                        continue
+                    if window_open:
+                        cv2.destroyWindow(WINDOW)
+                        window_open = close_check = False
+                        cv2.waitKey(1)
+                    time.sleep(0.1)
                     continue
-                if window_open:
-                    cv2.destroyWindow(WINDOW)
-                    window_open = close_check = False
-                    cv2.waitKey(1)
-                time.sleep(0.1)
-                continue
-            if cap is None:
-                cap = open_camera(args.camera, tries=3)
                 if cap is None:
-                    state.paused = True
-                    state.on_change()
-                    notify("Could not turn the camera back on. Is another app using it?")
+                    if time.monotonic() < retry_at:
+                        if not tray_mode and state.show_preview:
+                            if not blank_window("NO CAMERA - retrying (q = quit)"):
+                                break
+                        else:
+                            time.sleep(0.1)
+                        continue
+                    cap = open_camera(args.camera, tries=1)
+                    if cap is None:
+                        retry_at = time.monotonic() + CAMERA_RETRY
+                        camera_gone()
+                        continue
+                    grab, seq = FrameGrabber(cap), 0
+                    gm.resume = True  # don't jump if the real mouse was used meanwhile
+                    if gm.state == "no camera":
+                        gm.state = "no hand"
+                        state.on_change()
+                    fail_since = None
+                    seen_at = time.monotonic()
+
+                ok, frame, seq = grab.read(seq)
+                now = time.monotonic()
+                if not ok or frame is None:
+                    # Cameras sometimes drop a frame (or need a moment to start); only give up
+                    # on this one if it stays silent, then keep trying to open it again.
+                    gm.lost(now)
+                    if fail_since is None:
+                        fail_since = now
+                    elif now - fail_since > CAMERA_TIMEOUT:
+                        grab.release()
+                        grab = cap = None
+                        fail_since = None
+                        retry_at = now + CAMERA_RETRY
+                        camera_gone()
                     continue
-                grab, seq = FrameGrabber(cap), 0
-                gm.resume = True  # don't jump if the real mouse was used meanwhile
                 fail_since = None
-                seen_at = time.monotonic()
 
-            ok, frame, seq = grab.read(seq)
-            now = time.monotonic()
-            if not ok or frame is None:
-                # Cameras sometimes drop a frame (or need a moment to start); only give up
-                # if they stay silent.
-                gm.lost(now)
-                if fail_since is None:
-                    fail_since = now
-                elif now - fail_since > 3.0:
-                    notify("The camera stopped sending pictures.")
-                    break
-                continue
-            fail_since = None
+                # Monitors plugged in / unplugged / rearranged while running.
+                if now - bounds_at > BOUNDS_EVERY:
+                    bounds_at = now
+                    b = desktop_bounds(0, 0)
+                    if b[2] > 0 and b[3] > 0 and tuple(b) != (gm.bx, gm.by, gm.bw, gm.bh):
+                        gm.set_bounds(tuple(b))
 
-            frame = cv2.flip(frame, 1)  # mirror view; MediaPipe expects this for handedness
-            h, w = frame.shape[:2]
-            gm.aspect = w / h
-            ts = max(int(now * 1000), last_ts + 1)  # must strictly increase for VIDEO mode
-            last_ts = ts
+                frame = cv2.flip(frame, 1)  # mirror view; MediaPipe expects this for handedness
+                h, w = frame.shape[:2]
+                gm.aspect = w / h
+                ts = max(int(now * 1000), last_ts + 1)  # must strictly increase for VIDEO mode
+                last_ts = ts
 
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            lm = landmarker.find(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts, state.hand)
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                lm = landmarker.find(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts, state.hand)
 
-            state.measure = dict(gm.measure(lm), t=now) if lm else None
-            if state.calibrating:  # setting up in the window: measure only, no mouse control
-                gm.release_all()
-                gm.resume = True
-                gm.state = "calibrating" if lm else "no hand"
-            elif lm:
-                gm.update(lm, now)
-            else:
-                gm.lost(now)
+                state.measure = dict(gm.measure(lm), t=now) if lm else None
+                if state.calibrating:  # setting up in the window: measure only, no mouse control
+                    gm.release_all()
+                    gm.resume = True
+                    gm.state = "calibrating" if lm else "no hand"
+                elif lm:
+                    gm.update(lm, now)
+                else:
+                    gm.lost(now)
 
-            lag = (time.monotonic() - grab.frame_t) * 1000  # waiting for the tracker + tracking
-            state.lag_ms = 0.9 * state.lag_ms + 0.1 * lag if state.lag_ms else lag
-            fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-3)
-            t_prev = now
-            state.fps = fps
+                lag = (time.monotonic() - grab.frame_t) * 1000  # waiting for the tracker + tracking
+                state.lag_ms = 0.9 * state.lag_ms + 0.1 * lag if state.lag_ms else lag
+                fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-3)
+                t_prev = now
+                state.fps = fps
 
-            # Nobody's hand in view for a while (and no camera picture on screen): look less often.
-            if lm or state.calibrating or state.publish or state.show_preview:
-                seen_at = now
-            grab.idle = IDLE_INTERVAL if now - seen_at > IDLE_AFTER else 0.0
+                # Nobody's hand in view for a while (and no camera picture on screen): look less often.
+                if lm or state.calibrating or state.publish or state.show_preview:
+                    seen_at = now
+                grab.idle = IDLE_INTERVAL if now - seen_at > IDLE_AFTER else 0.0
 
-            if state.publish and now - last_preview >= PREVIEW_INTERVAL:  # picture for the app window
-                last_preview = now
-                state.frame = preview_picture(frame, lm, gm, fps)
+                if state.publish and now - last_preview >= PREVIEW_INTERVAL:  # picture for the app window
+                    last_preview = now
+                    state.frame = preview_picture(frame, lm, gm, fps)
 
-            if state.show_preview:
-                draw(frame, lm, gm.state, False, gm.margin if gm.mode == "absolute" else None, fps,
-                     gm.scroll_ref if gm.state == "scroll" else None, gm.SCROLL_DEADZONE)
-                cv2.imshow(WINDOW, frame)
-                window_open = True
-                key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), 27):
-                    if tray_mode:
-                        state.show_preview = False
-                        state.on_change()
-                    else:
-                        break
-                elif key == ord("p"):
-                    state.toggle_pause()
-                # Closing the window with its X button: imshow would just reopen it. Only
-                # trusted once the backend has reported the window as visible at least once.
-                try:
-                    visible = cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE)
-                except cv2.error:
-                    visible = 0 if close_check else -1
-                if visible >= 1:
-                    close_check = True
-                elif close_check:
+                if state.show_preview:
+                    draw(frame, lm, gm.state, False, gm.margin if gm.mode == "absolute" else None, fps,
+                         gm.scroll_ref if gm.state == "scroll" else None, gm.SCROLL_DEADZONE)
+                    cv2.imshow(WINDOW, frame)
+                    window_open = True
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (ord("q"), 27):
+                        if tray_mode:
+                            state.show_preview = False
+                            state.on_change()
+                        else:
+                            break
+                    elif key == ord("p"):
+                        state.toggle_pause()
+                    # Closing the window with its X button: imshow would just reopen it. Only
+                    # trusted once the backend has reported the window as visible at least once.
+                    try:
+                        visible = cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE)
+                    except cv2.error:
+                        visible = 0 if close_check else -1
+                    if visible >= 1:
+                        close_check = True
+                    elif close_check:
+                        window_open = close_check = False
+                        if tray_mode:
+                            state.show_preview = False
+                            state.on_change()
+                        else:
+                            break
+                elif window_open:
+                    cv2.destroyWindow(WINDOW)
+                    cv2.waitKey(1)
                     window_open = close_check = False
-                    if tray_mode:
-                        state.show_preview = False
-                        state.on_change()
-                    else:
-                        break
-            elif window_open:
-                cv2.destroyWindow(WINDOW)
-                cv2.waitKey(1)
-                window_open = close_check = False
+                errors = 0
+            except Exception as e:  # noqa: BLE001 - never leave a button held or die silently
+                errors += 1
+                import traceback
+                traceback.print_exc()
+                try:
+                    gm.release_all()
+                    gm.resume = True
+                except Exception:  # noqa: BLE001
+                    pass
+                if errors >= TRACKER_MAX_ERRORS:  # not a glitch: stop and tell the user why
+                    state.error = f"Hand tracking stopped because of an error:\n{type(e).__name__}: {e}"
+                    break
+                time.sleep(0.05)
     finally:
         state.quit = True
-        gm.release_all()
-        if grab is not None:
-            grab.release()
-        cv2.destroyAllWindows()
-        state.on_change()
+        try:
+            gm.release_all()
+        finally:
+            if grab is not None:
+                grab.release()
+            cv2.destroyAllWindows()
+            state.on_change()
 
 
 # ---------------------------------------------------------------- tray icon
@@ -1668,6 +1829,7 @@ STATUS_TEXT = {
     "scroll": "Scrolling", "clutch (fist)": "Cursor frozen (fist)", "no hand": "Show your hand to the camera",
     "aim": "Aiming", "shoot": "Left button down", "aim (right)": "Right button down",
     "calibrating": "Setting up - mouse paused",
+    "no camera": "Camera not found or in use - retrying",
 }
 
 
@@ -1833,7 +1995,7 @@ class ControlPanel:
         opt_row.pack(fill="x", pady=(0, 12))
         ttk.Checkbutton(opt_row, text="Start when computer starts", variable=self.auto_var,
                         command=lambda: self.set_autostart(self.auto_var.get())).pack(side="left")
-        self.upd_var = tk.BooleanVar(value=load_settings().get("update_check", True))
+        self.upd_var = tk.BooleanVar(value=load_settings().get("update_check", True) is not False)
         ttk.Checkbutton(opt_row, text="Check for updates", variable=self.upd_var,
                         command=lambda: self.set_update_check(self.upd_var.get())).pack(side="right")
 
@@ -1904,15 +2066,15 @@ class ControlPanel:
     def set_style(self, key):
         if key not in ("pinch", "trigger"):
             return
-        self.gm.release_all()
-        self.gm.style = key
+        self.gm.configure(style=key)  # thread-safe: the tracker may be mid-update
         save_settings(style=key)
         self._show_style()
         self.update_tray()
 
     def set_game(self, on):
-        self.gm.release_all()
-        self.gm.set_game(on)
+        with self.gm.lock:  # not in the middle of the tracker's update
+            self.gm.release_all()
+            self.gm.set_game(on)
         self.game_var.set(self.gm.game)
         save_settings(game=self.gm.game)
         self.update_tray()
@@ -1931,8 +2093,7 @@ class ControlPanel:
     def set_pointer(self, key):
         if key not in ("hand", "finger"):
             return
-        self.gm.pointer = key
-        self.gm.release_all()
+        self.gm.configure(pointer=key)
         save_settings(pointer=key)
         self._show_pointer()
         self.update_tray()
@@ -2165,7 +2326,8 @@ class ControlPanel:
             return
         try:
             self.tray.icon = tray_image(self.state.paused)
-            self.tray.title = f"{APP_NAME} (paused)" if self.state.paused else APP_NAME
+            self.tray.title = (f"{APP_NAME} (paused)" if self.state.paused else
+                               f"{APP_NAME} (no camera)" if self.gm.state == "no camera" else APP_NAME)
             self.tray.update_menu()
         except Exception:  # noqa: BLE001
             pass
@@ -2187,6 +2349,19 @@ class ControlPanel:
         self.update_tray()
 
     def poll(self):
+        """Runs every 40 ms on the Tk thread. An error in one step must not end the loop:
+        the window, tray menu and hotkey would all stop responding."""
+        try:
+            again = self._poll()
+        except Exception:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            again = not self.state.quit
+        if again:
+            self.root.after(40, self.poll)
+
+    def _poll(self):
+        """One poll step. Returns False once the app is quitting."""
         import queue
         try:
             while True:
@@ -2224,12 +2399,14 @@ class ControlPanel:
                     self.refresh()
                 elif kind == "quit":
                     self.quit()
-                    return
+                    return False
         except queue.Empty:
             pass
-        if self.state.quit:  # tracking stopped (e.g. camera unplugged)
+        if self.state.quit:  # tracking stopped
+            if self.state.error:  # ...because of an error: say so rather than vanish
+                notify(self.state.error + "\n\nPlease start Ghost Mouse again.")
             self.quit()
-            return
+            return False
 
         visible = self.root.state() != "withdrawn"
         if visible and self.cal_pending:
@@ -2254,7 +2431,7 @@ class ControlPanel:
                 self.preview.configure(image="", text=text, width=55, height=17)
             self.fps_label.configure(text=f"{self.state.fps:.0f} fps \u00b7 {self.state.lag_ms:.0f} ms"
                                      if self.state.publish else "")
-        self.root.after(40, self.poll)
+        return True
 
     def refresh_status_light(self):
         if not self.state.paused and not self.state.quit:
@@ -2319,13 +2496,15 @@ def main():
     ensure_model()
     sw, sh = screen_size()
     cfg = load_settings()
-    speed = args.speed if args.speed is not None else setting_number(cfg.get("speed"), SPEEDS)
+    speed = (args.speed if args.speed is not None
+             else setting_number(cfg.get("speed"), SPEEDS, lo=SPEED_RANGE[0], hi=SPEED_RANGE[1]))
     scroll = (args.scroll_speed if args.scroll_speed is not None
-              else setting_number(cfg.get("scroll_speed"), SCROLL_SPEEDS))
+              else setting_number(cfg.get("scroll_speed"), SCROLL_SPEEDS,
+                                  lo=SCROLL_RANGE[0], hi=SCROLL_RANGE[1]))
     hand = args.hand or (cfg.get("hand") if cfg.get("hand") in ("Right", "Left") else "Right")
     pointer = args.pointer or (cfg.get("pointer") if cfg.get("pointer") in ("hand", "finger") else "hand")
     style = args.style or (cfg.get("style") if cfg.get("style") in ("pinch", "trigger") else "pinch")
-    game = args.game or bool(cfg.get("game", False))
+    game = args.game or cfg.get("game") is True
     gm = GestureMouse(sw, sh, args.margin, scroll, speed, "absolute" if args.absolute else "relative",
                       bounds=desktop_bounds(sw, sh), pointer=pointer, style=style, game=game)
     apply_calibration(gm, cfg.get("calibration"))
@@ -2333,19 +2512,40 @@ def main():
 
     # macOS shows the camera-permission prompt on first use; keep retrying while it's open.
     cap = open_camera(args.camera, tries=15 if sys.platform == "darwin" else 2)
-    if cap is None:
+    if cap is None and use_ui and sys.platform != "darwin":
+        # e.g. started at login before the webcam is ready, or Teams has it: the window
+        # says "Camera not found or in use" and the tracker keeps trying.
+        print(f"Could not open camera {args.camera}; will keep trying.", file=sys.stderr)
+        gm.state = "no camera"
+    elif cap is None:
         extra = ("\n\nAllow camera access in System Settings > Privacy & Security > Camera, "
                  "then start the app again." if sys.platform == "darwin" else "")
         fatal(f"Could not open camera {args.camera}. Is another app using it? "
               f"Try --camera {args.camera + 1}.{extra}")
 
-    landmarker = HandTracker(lambda n: vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
-        base_options=BaseOptions(model_asset_path=MODEL_PATH),
-        running_mode=vision.RunningMode.VIDEO,
-        num_hands=n,  # 2 = detect both, so the other hand can't be mistaken for this one
-        min_hand_detection_confidence=0.6,
-        min_tracking_confidence=0.5,
-    )))
+    # Load the model ourselves and hand MediaPipe the bytes: its own file loading fails on
+    # Windows when the path has non-ASCII characters (a user name like "José" in the temp
+    # folder the packaged app unpacks to).
+    try:
+        with open(MODEL_PATH, "rb") as f:
+            model_data = f.read()
+        landmarker = HandTracker(lambda n: vision.HandLandmarker.create_from_options(
+            vision.HandLandmarkerOptions(
+                base_options=BaseOptions(model_asset_buffer=model_data),
+                running_mode=vision.RunningMode.VIDEO,
+                num_hands=n,  # 2 = detect both, so the other hand can't be mistaken for this one
+                min_hand_detection_confidence=0.6,
+                min_tracking_confidence=0.5,
+            )))
+    except Exception as e:  # noqa: BLE001
+        if cap is not None:
+            cap.release()
+        if MODEL_PATH != _BUNDLED:  # a damaged download: fetch it again next time
+            try:
+                os.remove(MODEL_PATH)
+            except OSError:
+                pass
+        fatal(f"Could not load the hand model:\n{e}\n\nPlease start Ghost Mouse again.")
 
     state = AppState(show_preview=not use_ui and not args.no_preview, hand=hand)
     start_hotkey(state)

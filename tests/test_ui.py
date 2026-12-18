@@ -79,6 +79,8 @@ class FakeLM:
 
 hm.vision.HandLandmarker.create_from_options = staticmethod(lambda o: FakeLM())
 hm.ensure_model = lambda: None
+hm.MODEL_PATH = os.path.join(HOME, "fake.task")  # read by main(), then given to the fake model
+open(hm.MODEL_PATH, "wb").close()
 uis = []
 _CP = hm.ControlPanel
 
