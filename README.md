@@ -8,12 +8,16 @@ Control your mouse with your right hand using your webcam.
 Get the file for your computer from the **Releases** page (right side of the repo page):
 
 - **Windows** (recommended): [`GhostMouse-Setup.exe`](https://github.com/FINLABPH/ghostmouse/releases/latest/download/GhostMouse-Setup.exe)
-  → run it (no admin rights needed). It installs to your user folder, adds a Start menu shortcut
-  (optionally a desktop shortcut and *start when I sign in*) and can be uninstalled from
-  Settings → Apps. Running a newer installer updates it in place.
-  **Portable**: [`HandMouse-Windows.zip`](https://github.com/FINLABPH/ghostmouse/releases/latest/download/HandMouse-Windows.zip)
-  → unzip → double-click `HandMouse.exe`.
-  Either way, if SmartScreen warns you, click *More info → Run anyway* (the app isn't code-signed).
+  1. Open the downloaded file. If your browser asks, choose **Keep**.
+  2. If *Windows protected your PC* appears, click **More info → Run anyway** (the app isn't
+     code-signed, so Windows doesn't recognise it yet).
+  3. Click **Install**. No admin rights needed; Ghost Mouse opens by itself when it's done.
+
+  It installs to your user folder with a Start menu and desktop shortcut (untick the desktop
+  one if you like; *start when I sign in* is off unless you tick it). Uninstall from
+  Settings → Apps. Running a newer installer updates it in place and keeps your settings.
+  **Portable** (no install): [`HandMouse-Windows.zip`](https://github.com/FINLABPH/ghostmouse/releases/latest/download/HandMouse-Windows.zip)
+  → unzip → double-click `HandMouse.exe` (starts a little slower than the installed app).
 - **macOS (Apple Silicon, M1 and newer)**: `HandMouse-macOS.zip`. **Intel Mac**: `HandMouse-macOS-Intel.zip`.
   Unzip and double-click `HandMouse.app`. The first time, macOS blocks it: open
   System Settings → Privacy & Security, scroll down and click **Open Anyway**.

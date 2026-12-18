@@ -72,8 +72,21 @@ jobs:
           pyinstaller --onefile --windowed --name HandMouse --collect-all mediapipe $HIDDEN \
             --icon assets/icon.ico --version-file version_info.txt \
             --add-data "hand_landmarker.task;." hand_mouse.py
-      - name: Installer (Windows)
+      # The installer gets a --onedir build (a folder: HandMouse.exe + _internal\). It starts
+      # instantly, where the one-file exe above unpacks itself into %TEMP% on every launch.
+      # The portable zip keeps the one-file exe: it still works if run from inside the zip.
+      - name: Build for installer (Windows)
+        id: onedir
         if: runner.os == 'Windows'
+        continue-on-error: true   # never let the installer block the zip download
+        shell: bash
+        run: |
+          pyinstaller --noconfirm --onedir --windowed --name HandMouse --collect-all mediapipe $HIDDEN \
+            --icon assets/icon.ico --version-file version_info.txt --workpath build/onedir \
+            --add-data "hand_landmarker.task;." hand_mouse.py
+          du -sh dist/HandMouse
+      - name: Installer (Windows)
+        if: runner.os == 'Windows' && steps.onedir.outcome == 'success'
         continue-on-error: true   # never let the installer block the zip download
         shell: pwsh
         run: |
@@ -86,7 +99,7 @@ jobs:
           }
           & $iscc /Qp "/DAppVersion=1.0.${{ github.run_number }}" installer\GhostMouse.iss
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          Get-Item GhostMouse-Setup.exe
+          Get-Item GhostMouse-Setup.exe | Format-List Name, Length
       - name: Build (Linux)
         if: runner.os == 'Linux'
         run: |
