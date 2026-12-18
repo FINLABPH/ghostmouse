@@ -96,6 +96,9 @@ Filename: "{app}\HandMouse.exe"; StatusMsg: "Starting Ghost Mouse..."; Flags: no
 Type: filesandordirs; Name: "{app}\_internal"
 
 [Code]
+var
+  AutostartShown: Boolean;  // the options page was shown, with the sign-in box as it is now
+
 // Ghost Mouse keeps running in the tray, which would lock its files. Close it (/T: also the
 // child process that older one-file versions started) before files are replaced or removed.
 procedure KillApp();
@@ -107,11 +110,41 @@ begin
     Sleep(1000);  // let Windows release the files
 end;
 
+// Is "Start when computer starts" on now, for the app in folder Dir?
+function AutostartIsOn(Dir: String): Boolean;
+var
+  Cmd: String;
+begin
+  Result := RegQueryStringValue(HKCU, '{#RunKey}', 'GhostMouse', Cmd) and
+            (Pos(Lowercase(Dir), Lowercase(Cmd)) > 0);
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 begin
   // the options page is the last one before installing
   if CurPageID = wpSelectTasks then
+  begin
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
+    // An update shows the sign-in box as the app's own setting is now (it may have been
+    // switched off in the app since the last install), not as it was ticked last time.
+    if not AutostartShown then
+    begin
+      AutostartShown := True;
+      // WizardDirValue: {app} can't be used yet on this page
+      if AutostartIsOn(WizardDirValue) then
+        WizardSelectTasks('autostart')
+      else
+        WizardSelectTasks('!autostart');
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  // the box was shown as it is now, so unticking it on an update turns it off
+  if (CurStep = ssPostInstall) and AutostartShown and not WizardIsTaskSelected('autostart')
+     and AutostartIsOn(ExpandConstant('{app}')) then
+    RegDeleteValue(HKCU, '{#RunKey}', 'GhostMouse');
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -121,15 +154,12 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  Cmd: String;
 begin
   if CurUninstallStep = usUninstall then
   begin
     KillApp();
     // the app's own "Start when computer starts" setting points here too: remove it
-    if RegQueryStringValue(HKCU, '{#RunKey}', 'GhostMouse', Cmd) and
-       (Pos(Lowercase(ExpandConstant('{app}')), Lowercase(Cmd)) > 0) then
+    if AutostartIsOn(ExpandConstant('{app}')) then
       RegDeleteValue(HKCU, '{#RunKey}', 'GhostMouse');
   end;
 end;
