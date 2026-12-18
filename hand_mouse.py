@@ -742,7 +742,11 @@ class GestureMouse:
             return  # not confirmed yet (could be a one-frame misdetection)
 
         if pose == "fist":
-            self.release_all()
+            # let go of everything, but stay in the fist pose: resetting it (release_all)
+            # would make a relaxed fist prove itself "clearly" curled again every 2 frames
+            pose_now = self.pose, self.pose_count
+            self._release_all()
+            self.pose, self.pose_count = pose_now
             self.resume = True
             self.state = "clutch (fist)"
             return
@@ -1223,7 +1227,13 @@ def derive_thresholds(meas):
 
 def apply_calibration(gm, cal):
     """Set saved per-user thresholds on the GestureMouse instance (overriding the class
-    defaults). cal=None (or nothing valid) goes back to the defaults."""
+    defaults). cal=None (or nothing valid) goes back to the defaults. Called from the window
+    thread: holds the gesture lock, so the tracker never sees half-applied thresholds."""
+    with gm.lock:
+        _apply_calibration(gm, cal)
+
+
+def _apply_calibration(gm, cal):
     for k in CAL_LIMITS:
         gm.__dict__.pop(k, None)
     if not isinstance(cal, dict):
@@ -1518,7 +1528,7 @@ def preview_picture(frame, lm, gm, fps):
                       interpolation=cv2.INTER_AREA)  # draw small: cheaper
     draw(view, lm, gm.state, False, None, fps,
          gm.scroll_ref if gm.state == "scroll" else None, gm.SCROLL_DEADZONE, label=False,
-         edge=gm.EDGE if gm.mode == "relative" else 0.0, gliding=gm.gliding)
+         edge=gm.EDGE if gm.mode == "relative" or gm.game else 0.0, gliding=gm.gliding)
     return cv2.cvtColor(view, cv2.COLOR_BGR2RGB)
 
 
@@ -1571,6 +1581,7 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
                         grab.release()
                         grab = cap = None
                     state.frame = None
+                    state.fps = fps = 0.0  # on resume: "Starting camera", not the last gesture
                     retry_at = 0.0  # on resume, try the camera straight away
                     if not tray_mode and state.show_preview:
                         if not blank_window("PAUSED - press p to resume"):
@@ -1601,7 +1612,7 @@ def run_tracker(args, state, gm, cap, landmarker, tray_mode):
                         gm.state = "no hand"
                         state.on_change()
                     fail_since = None
-                    seen_at = time.monotonic()
+                    seen_at = t_prev = time.monotonic()
 
                 ok, frame, seq = grab.read(seq)
                 now = time.monotonic()
@@ -2611,9 +2622,11 @@ class ControlPanel:
         if st.calibrating:
             return ("Setting up \u00b7 show your hand" if gm.state == "no hand" else "Setting up",
                     self.WARN, None)
+        s = gm.state
+        if s == "no camera":  # checked before fps: with no camera at startup fps stays 0
+            return STATUS_TEXT[s], self.WARN, None
         if not st.fps:
             return "Starting camera\u2026", self.MUTED, None
-        s = gm.state
         if s == "no hand":
             return f"No hand \u00b7 show your {st.hand.lower()} hand", self.MUTED, None
         if s in ("move", "aim") and getattr(gm, "gliding", False):
@@ -2753,6 +2766,8 @@ class ControlPanel:
                 self.photo = self.shown = None
                 if self.state.paused:
                     text = "Paused \u2014 the camera is off.\n\nPress Resume or Space to carry on."
+                elif self.gm.state == "no camera":
+                    text = "Camera not found or in use.\nTrying again every few seconds\u2026"
                 elif self.show_cam.get() or self.state.calibrating:
                     text = "Starting the camera\u2026"
                 else:

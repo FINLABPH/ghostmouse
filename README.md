@@ -104,4 +104,4 @@ acceleration and lighter smoothing, so your aim stays predictable. Tune it with 
 ## OS notes
 - **macOS**: allow Camera and Accessibility for your terminal (System Settings → Privacy & Security).
 - **Linux**: works on X11. On Wayland, mouse control may be blocked; log in with an X11 session.
-- If it follows the wrong hand, switch "Which hand?" in the app window.
+- If it follows the wrong hand, switch **Hand** in the app window.
