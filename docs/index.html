@@ -6,16 +6,25 @@
 <title>Ghost Mouse: your hand is the mouse</title>
 <meta name="theme-color" content="#0d0e14">
 <meta name="color-scheme" content="dark">
-<meta name="description" content="Control your computer's mouse with your hand and a webcam. Free for Windows, macOS and Linux.">
+<meta name="description" content="Ghost Mouse turns your webcam into a mouse: move, click, drag and scroll with your bare hand, for work and for games. Free for Windows, macOS and Linux.">
+<link rel="canonical" href="https://finlabph.github.io/ghostmouse/">
+<meta property="og:site_name" content="Ghost Mouse">
 <meta property="og:title" content="Ghost Mouse: your hand is the mouse">
-<meta property="og:description" content="Control your computer's mouse with your hand and a webcam. Free for Windows, macOS and Linux.">
+<meta property="og:description" content="Turn your webcam into a mouse: move, click, drag and scroll with your bare hand. Free for Windows, macOS and Linux. Try it in your browser.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://finlabph.github.io/ghostmouse/">
+<meta property="og:image" content="https://finlabph.github.io/ghostmouse/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Ghost Mouse: your hand is the mouse">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="apple-touch-icon" href="icon.png">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M7 3l17 11-8 1.5 4.5 9-3.5 1.8-4.5-9L7 23z' fill='%237c6cff'/></svg>">
 <style>
   :root {
     --bg: #0d0e14; --panel: #161823; --panel2: #1d2030; --line: #2a2e42;
     --text: #e9eaf2; --muted: #9a9fb8; --accent: #7c6cff; --accent2: #36d6b5;
+    --accent-fill: #6656e8; /* accent behind white text: 5.2:1 contrast */
     --radius: 14px;
     color-scheme: dark;
   }
@@ -42,13 +51,18 @@
   .hero h1 span { background: linear-gradient(90deg, var(--accent), var(--accent2));
     -webkit-background-clip: text; background-clip: text; color: transparent; }
   .hero p { font-size: 20px; color: var(--muted); max-width: 620px; margin: 0 auto 36px; }
+  .howto { list-style: none; padding: 0; margin: 40px auto 0; display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; }
+  .howto li { display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-radius: 12px;
+    background: var(--panel); border: 1px solid var(--line); font-size: 15px; color: var(--muted); }
+  .howto b { font-size: 22px; line-height: 1; font-weight: 400; }
+  .howto strong { color: var(--text); font-weight: 600; }
   .cta { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
   .btn { display: inline-flex; align-items: center; gap: 10px; padding: 14px 24px; border-radius: 12px;
     font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; border: 1px solid var(--line);
     background: var(--panel2); color: var(--text); transition: transform .1s, background .15s; }
   .btn:hover, .btn.hover { background: #262a3d; }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.primary:hover, .btn.primary.hover { background: #6b5bf0; }
+  .btn.primary { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; }
+  .btn.primary:hover, .btn.primary.hover { background: #5747d6; border-color: #5747d6; }
   .btn:disabled { opacity: .6; cursor: progress; }
   .btn.pressed, .btn:active { transform: scale(.96); }
   .small { font-size: 14px; color: var(--muted); }
@@ -84,7 +98,7 @@
   .menu { position: fixed; z-index: 60; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px;
     padding: 6px; min-width: 160px; box-shadow: 0 10px 30px rgba(0,0,0,.5); display: none; }
   .menu [role=menuitem] { padding: 8px 12px; border-radius: 6px; font-size: 14px; cursor: pointer; }
-  .menu [role=menuitem]:hover, .menu [role=menuitem].hover, .menu [role=menuitem]:focus { background: var(--accent); outline: none; }
+  .menu [role=menuitem]:hover, .menu [role=menuitem].hover, .menu [role=menuitem]:focus { background: var(--accent-fill); outline: none; }
 
   .cam { position: relative; aspect-ratio: 4/3; border-radius: 10px; overflow: hidden; background: #000; }
   .cam video, .cam canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
@@ -103,7 +117,7 @@
   .seg button { font: inherit; font-size: 13px; padding: 6px 10px; border: 0; border-radius: 7px; cursor: pointer;
     background: transparent; color: var(--muted); transition: background .15s, color .15s, transform .1s; }
   .seg button:hover, .seg button.hover { color: var(--text); background: #262a3d; }
-  .seg button[aria-pressed=true] { background: var(--accent); color: #fff; }
+  .seg button[aria-pressed=true] { background: var(--accent-fill); color: #fff; }
   .seg button.pressed { transform: scale(.95); }
   .hint { margin: -4px 0 0; font-size: 13px; color: var(--muted); }
   .legend { list-style: none; padding: 0; margin: 16px 0 0; font-size: 14px; }
@@ -133,9 +147,10 @@
   .dl h3 { font-size: 20px; display: flex; align-items: center; gap: 10px; }
   .dl ol { margin: 0; padding-left: 20px; color: var(--muted); font-size: 14px; flex: 1; }
   .dl .btn { justify-content: center; }
+  .dl .foot { margin: 0; min-height: 3.2em; }
   .hero .note { margin: 18px auto 0; max-width: 520px; padding: 12px 16px; border-radius: 12px; border: 1px solid var(--line);
     background: var(--panel); color: var(--muted); font-size: 15px; line-height: 1.5; }
-  .tag { font-size: 12px; padding: 2px 8px; border-radius: 99px; background: var(--accent); color: #fff; font-weight: 600; }
+  .tag { font-size: 12px; padding: 2px 8px; border-radius: 99px; background: var(--accent-fill); color: #fff; font-weight: 600; }
 
   .features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
   .features .card p, .gaming .card p { color: var(--muted); margin: 0; font-size: 15px; }
@@ -149,26 +164,29 @@
   .appgrid { display: grid; grid-template-columns: 3fr 2fr; gap: 32px; align-items: center; }
   .appwin { background: #12131b; border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; font-size: 13px;
     box-shadow: 0 20px 60px rgba(0,0,0,.45); user-select: none; -webkit-user-select: none; }
-  .aw-top { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+  .aw-top { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
   .aw-top b { font-size: 16px; margin-right: auto; }
-  .aw-status { color: var(--accent2); }
-  .aw-body { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  .aw-cam { background: var(--panel); border-radius: 8px; padding: 8px; }
+  .aw-pill { color: #0b2a23; background: var(--accent2); border-radius: 99px; padding: 2px 12px; font-weight: 700; font-size: 12px; }
+  .aw-banner { background: #262447; border-radius: 6px; padding: 5px 10px; margin-bottom: 10px; font-size: 12px; text-decoration: underline; }
+  .aw-body { display: grid; grid-template-columns: 1fr 1.1fr; gap: 10px; }
+  .aw-cam, .aw-side { background: var(--panel); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 5px; }
   .aw-cam svg { display: block; width: 100%; aspect-ratio: 4/3; border-radius: 6px; background: radial-gradient(circle at 55% 45%, #2a3550, #161b2b 70%); }
-  .aw-gh { display: block; margin: 10px 2px 4px; }
-  .aw-guide { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin: 0 2px; font-size: 11.5px; }
-  .aw-guide dt { color: var(--text); }
-  .aw-guide dd { margin: 0; color: var(--muted); }
-  .aw-side { background: var(--panel); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
   .aw-h { font-weight: 600; font-size: 12px; }
-  .aw-row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
+  .aw-sub { font-size: 11.5px; color: var(--muted); }
+  .aw-row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 2px; }
   .aw-btn { border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; font-size: 12px; color: var(--muted); white-space: nowrap; }
-  .aw-btn.on { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .aw-check { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+  .aw-btn.on { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; }
+  .aw-check { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
   .aw-check::before { content: ""; width: 10px; height: 10px; border: 1px solid var(--muted); border-radius: 2px; }
   .aw-check.on::before { background: var(--accent); border-color: var(--accent); }
-  .aw-slider { height: 6px; border-radius: 3px; background: var(--panel2); border: 1px solid var(--line); margin-bottom: 4px; }
+  .aw-slider { height: 6px; border-radius: 3px; background: var(--panel2); border: 1px solid var(--line); margin: 4px 0; }
   .aw-slider i { display: block; height: 100%; border-radius: 3px; background: var(--accent); }
+  .aw-guide { margin: 0; display: grid; gap: 2px; font-size: 12px; }
+  .aw-guide div { padding: 4px 8px; border-left: 3px solid transparent; border-radius: 3px; }
+  .aw-guide div.lit { background: #27264a; border-left-color: var(--accent); }
+  .aw-guide dt { color: var(--text); font-weight: 600; }
+  .aw-guide dd { margin: 0; color: var(--muted); }
+  .aw-foot { margin-top: 10px; font-size: 11.5px; color: var(--muted); }
   .checks { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; color: var(--muted); font-size: 15px; }
   .checks li { padding-left: 26px; position: relative; }
   .checks li::before { content: ""; position: absolute; left: 4px; top: 7px; width: 10px; height: 6px;
@@ -181,7 +199,7 @@
   .steps .card { display: flex; flex-direction: column; gap: 12px; }
   .steps h3 { display: flex; align-items: center; gap: 10px; margin: 0; }
   .steps h3::before { counter-increment: step; content: counter(step); flex: none; width: 28px; height: 28px; border-radius: 50%;
-    display: grid; place-items: center; background: var(--accent); color: #fff; font-size: 14px; }
+    display: grid; place-items: center; background: var(--accent-fill); color: #fff; font-size: 14px; }
   .steps p { margin: 0; color: var(--muted); font-size: 14px; }
   .steps.flash .card { border-color: var(--accent2); transition: border-color .3s; }
   .mock { border-radius: 8px; font: 12px/1.45 "Segoe UI", system-ui, sans-serif; user-select: none; -webkit-user-select: none;
@@ -220,6 +238,7 @@
 
   @media (max-width: 900px) {
     .demo, .dl, .features, .playground, .gaming, .appgrid, .steps { grid-template-columns: 1fr; }
+    .appwin { max-width: 640px; }
     .demo > .card { order: -1; } /* camera controls first on narrow screens */
     nav .links a.hide-sm { display: none; }
   }
@@ -233,7 +252,6 @@
     section h2 { font-size: 28px; }
     .aw-body { grid-template-columns: 1fr; }
     .aw-cam svg { aspect-ratio: 16/9; }
-    .aw-gh, .aw-guide { display: none; }
   }
 </style>
 </head>
@@ -256,21 +274,27 @@
 <header class="hero">
   <div class="wrap">
     <h1>Your hand is<br><span>the mouse.</span></h1>
-    <p>Ghost Mouse watches your hand through your webcam and turns it into a mouse. Move, click, drag, scroll and right-click, all without touching anything. It even plays games.</p>
+    <p>Ghost Mouse turns your webcam into a mouse: move, click, drag and scroll with your bare hand. For work and for games.</p>
     <div class="cta">
       <a class="btn primary" id="heroDl" href="#download">Download</a>
       <a class="btn" href="#try">Try it in your browser</a>
     </div>
     <p class="dlmeta" id="dlMeta" hidden></p>
-    <p class="small" style="margin-top:18px">Free · Windows, macOS, Linux · Runs fully on your computer</p>
     <p class="note" id="mobileNote" hidden>Ghost Mouse is a desktop app for Windows, macOS and Linux. Open this page on your computer to download it. You can still try the demo below.</p>
+    <p class="small" style="margin-top:18px">Free · Windows, macOS, Linux · Runs fully on your computer</p>
+    <ul class="howto" aria-label="The basic gestures">
+      <li><b aria-hidden="true">✋</b><span><strong>Open hand</strong> moves the cursor</span></li>
+      <li><b aria-hidden="true">🤏</b><span><strong>Pinch</strong> clicks, hold to drag</span></li>
+      <li><b aria-hidden="true">✌️</b><span><strong>Peace sign</strong> scrolls</span></li>
+      <li><b aria-hidden="true">✊</b><span><strong>Fist</strong> holds the cursor still</span></li>
+    </ul>
   </div>
 </header>
 
 <section id="try">
   <div class="wrap">
     <h2>Try it right here</h2>
-    <p class="lead">Turn on your camera and hold up your right hand, palm facing the screen. Keep it low and relaxed: small slow moves are precise, a quick flick crosses the screen, like a trackpad. Hold your hand near the left or right edge of the camera view and the cursor keeps gliding. Try both gesture styles. In the browser, your hand controls the green cursor on this page. Download the app to control your whole computer.</p>
+    <p class="lead">Press <b>Start camera</b> and hold up your right hand, palm toward the screen. Your hand moves the green cursor on this page, like a trackpad: slow moves are precise, a quick flick goes far. Then pinch the tiles, scroll the list, drag the block and right-click the box. The app does the same for your whole computer.</p>
 
     <div class="demo">
       <div class="playground">
@@ -279,8 +303,8 @@
           <div class="tiles" id="tiles"></div>
         </div>
         <div class="card">
-          <h3 data-pinch="Scroll: peace sign, tilt up/down and hold" data-trigger="Scroll: index + pinky up, tilt and hold">Scroll: peace sign, tilt up/down and hold</h3>
-          <div class="scrollbox" id="scrollbox"></div>
+          <h3 data-pinch="Scroll: peace sign, tilt up or down and hold" data-trigger="Scroll: index + pinky up, tilt and hold">Scroll: peace sign, tilt up or down and hold</h3>
+          <div class="scrollbox" id="scrollbox" tabindex="0" role="region" aria-label="Scrollable list"></div>
         </div>
         <div class="card">
           <h3 data-pinch="Drag: pinch and hold" data-trigger="Drag: hold the thumb down">Drag: pinch and hold</h3>
@@ -317,14 +341,14 @@
           <p class="hint" id="pointerHint">Move your whole hand, like a trackpad.</p>
           <div class="opt"><span id="optStyle">Style</span>
             <div class="seg" role="group" aria-labelledby="optStyle" data-opt="style">
-              <button type="button" data-v="pinch" aria-pressed="true">Pinch</button><button type="button" data-v="trigger" aria-pressed="false">Trigger (games)</button>
+              <button type="button" data-v="pinch" aria-pressed="true">Pinch</button><button type="button" data-v="trigger" aria-pressed="false">Finger gun (games)</button>
             </div></div>
         </div>
         <ul class="legend" id="legend">
           <li data-s="move"><b>Open hand</b><span>move (flick to go far)</span></li>
           <li data-s="click"><b>Thumb + index</b><span>click / hold to drag</span></li>
           <li data-s="right click"><b>Thumb + middle</b><span>right click</span></li>
-          <li data-s="scroll"><b>Peace sign</b><span>hold above/below start to scroll</span></li>
+          <li data-s="scroll"><b>Peace sign</b><span>tilt and hold to scroll</span></li>
           <li data-s="clutch"><b>Fist</b><span>freeze cursor, move hand back</span></li>
           <li data-s="glide"><b>Hand at side edge</b><span>cursor keeps gliding</span></li>
         </ul>
@@ -348,10 +372,10 @@
 <section id="gaming">
   <div class="wrap">
     <h2>Works for gaming</h2>
-    <p class="lead">Switch the gesture style to <b>Trigger</b> and your hand becomes a finger gun. Buttons stay held for as long as you hold the pose, so you can keep firing, drag, or aim down sights.</p>
+    <p class="lead">Switch the gesture style to <b>Finger gun</b> and your hand works like one: point to aim, thumb down to shoot. Buttons stay held for as long as you hold the pose, so you can keep firing, drag, or aim down sights.</p>
     <div class="gaming">
       <div class="card">
-        <h3>Trigger style</h3>
+        <h3>Finger gun gestures</h3>
         <ul class="legend gtable">
           <li><b>Point your index (finger gun)</b><span>aim / move</span></li>
           <li><b>Thumb down onto the index</b><span>left button, held while down</span></li>
@@ -360,12 +384,12 @@
           <li><b>Fist</b><span>freeze</span></li>
           <li><b>Hand at the side edge</b><span>keep turning</span></li>
         </ul>
-        <a class="btn" href="#try" data-try-style="trigger" style="margin-top:16px">Try Trigger style above</a>
+        <a class="btn" href="#try" data-try-style="trigger" style="margin-top:16px">Try the finger gun in the demo</a>
       </div>
       <div class="card">
         <h3>Game mode</h3>
-        <p>Games that read raw mouse input ignore cursor jumps. Game mode sends raw mouse movement like a real mouse, with no acceleration and lighter smoothing, so your aim stays predictable. Tune it with <b>Cursor speed</b>.</p>
-        <p>Tick <b>Game mode</b> in the app window (Windows and Linux). It can't run in a browser, so the demo above shows Trigger style only.</p>
+        <p>Games that read raw mouse input ignore cursor jumps. Game mode sends raw mouse movement like a real mouse, with no acceleration and lighter smoothing, so your aim stays predictable. Tune it with the <b>Speed</b> slider.</p>
+        <p>In the app, open <b>Settings</b>, choose <b>Finger gun (games)</b> and tick <b>Game mode</b> (Windows and Linux). Game mode can't run in a browser, so the demo above shows the finger gun gestures only.</p>
       </div>
     </div>
   </div>
@@ -376,46 +400,47 @@
     <h2>The app</h2>
     <p class="lead">Open Ghost Mouse and its window shows what your hand is doing, with every setting one click away. Your choices are remembered.</p>
     <div class="appgrid">
-      <div class="appwin" role="img" aria-label="The Ghost Mouse app window: camera view with the tracked hand, gesture guide, and settings for hand, movement, gesture style, game mode, speeds and start at login">
-        <div class="aw-top"><b>Ghost Mouse</b><span class="aw-status">Tracking your hand</span><span class="aw-btn on">Pause</span></div>
+      <div class="appwin" role="img" aria-label="The Ghost Mouse app window: a status light and Pause button at the top, the camera view with your tracked hand and the Hand, Move with and Speed settings on the left, and the gesture guide on the right with the gesture it sees lit up">
+        <div class="aw-top"><b>Ghost Mouse</b><span class="aw-pill">Click</span><span class="aw-btn">Pause</span></div>
+        <div class="aw-banner">A new version is ready: click to download</div>
         <div class="aw-body">
           <div class="aw-cam">
             <svg viewBox="0 0 160 120" aria-hidden="true">
               <g stroke="#36d6b5" stroke-width="2.2" fill="none" stroke-linecap="round">
-                <path d="M80 104 L56 92 L46 78 L38 68 M80 104 L66 62 L64 44 L63 30 M66 62 L80 60 L92 62 L102 68 L80 104 M80 60 L80 40 L80 24 M92 62 L94 44 L95 32 M102 68 L106 54 L108 44"/>
+                <path d="M80 104 L56 92 L50 78 L58 62 M80 104 L66 62 L62 50 L59 60 M66 62 L80 60 L92 62 L102 68 L80 104 M80 60 L80 40 L80 24 M92 62 L94 44 L95 32 M102 68 L106 54 L108 44"/>
               </g>
-              <g fill="#7c6cff"><circle cx="80" cy="104" r="2.6"/><circle cx="38" cy="68" r="2.6"/><circle cx="63" cy="30" r="2.6"/><circle cx="80" cy="24" r="2.6"/><circle cx="95" cy="32" r="2.6"/><circle cx="108" cy="44" r="2.6"/><circle cx="66" cy="62" r="2.6"/><circle cx="80" cy="60" r="2.6"/><circle cx="92" cy="62" r="2.6"/><circle cx="102" cy="68" r="2.6"/></g>
+              <g fill="#7c6cff"><circle cx="80" cy="104" r="2.6"/><circle cx="58" cy="62" r="2.6"/><circle cx="59" cy="60" r="2.6"/><circle cx="80" cy="24" r="2.6"/><circle cx="95" cy="32" r="2.6"/><circle cx="108" cy="44" r="2.6"/><circle cx="66" cy="62" r="2.6"/><circle cx="80" cy="60" r="2.6"/><circle cx="92" cy="62" r="2.6"/><circle cx="102" cy="68" r="2.6"/></g>
             </svg>
-            <span class="aw-h aw-gh">Gestures</span>
-            <dl class="aw-guide">
-              <dt>Point with your index</dt><dd>Aim / move</dd>
-              <dt>Thumb down on index</dt><dd>Left button</dd>
-              <dt>Middle finger up too</dt><dd>Right button</dd>
-              <dt>Index + pinky up, tilt</dt><dd>Scroll</dd>
-              <dt>Fist</dt><dd>Freeze the cursor</dd>
-            </dl>
-          </div>
-          <div class="aw-side">
-            <span class="aw-h">Which hand?</span>
+            <span class="aw-check on">Show camera</span>
+            <span class="aw-h">Hand</span>
             <div class="aw-row"><span class="aw-btn on">Right hand</span><span class="aw-btn">Left hand</span></div>
             <span class="aw-h">Move with</span>
             <div class="aw-row"><span class="aw-btn on">Whole hand</span><span class="aw-btn">Index finger</span></div>
-            <span class="aw-h">Gesture style</span>
-            <div class="aw-row"><span class="aw-btn">Pinch</span><span class="aw-btn on">Trigger (games)</span></div>
-            <span class="aw-check on">Game mode</span>
-            <span class="aw-h">Cursor speed</span><span class="aw-slider"><i style="width:45%"></i></span>
-            <span class="aw-h">Scroll speed</span><span class="aw-slider"><i style="width:30%"></i></span>
-            <span class="aw-check">Start when computer starts</span>
+            <span class="aw-h">Speed</span><span class="aw-slider"><i style="width:45%"></i></span>
+          </div>
+          <div class="aw-side">
+            <div class="aw-row aw-tabs"><span class="aw-btn on">Gestures</span><span class="aw-btn">Settings</span></div>
+            <span class="aw-sub">Pinch gestures. The one I see lights up.</span>
+            <dl class="aw-guide">
+              <div><dt>Open hand, move it</dt><dd>Move. Flick to go far.</dd></div>
+              <div class="lit"><dt>Pinch thumb + index</dt><dd>Click. Hold to drag.</dd></div>
+              <div><dt>Pinch thumb + middle</dt><dd>Right click.</dd></div>
+              <div><dt>Peace sign, tilt</dt><dd>Scroll up / down / sideways.</dd></div>
+              <div><dt>Make a fist</dt><dd>Freeze, move hand back.</dd></div>
+              <div><dt>Hand at the side edge</dt><dd>Glide on to the next screen.</dd></div>
+            </dl>
           </div>
         </div>
+        <div class="aw-foot">Space or Ctrl+Alt+H: pause / resume · Closing keeps it running in the tray</div>
       </div>
       <ul class="checks">
-        <li><b>Camera view</b> with your hand drawn on it, and what it's doing right now.</li>
+        <li><b>Status light</b> at the top says what it sees right now, and <b>Pause</b> turns the camera off.</li>
+        <li><b>Gestures tab:</b> the gesture it's seeing lights up, so you learn them as you go.</li>
         <li><b>Right or left hand.</b> The other hand is ignored, so you can keep typing.</li>
-        <li><b>Cursor and scroll speed</b> sliders, and <b>start when your computer starts</b>.</li>
+        <li><b>Settings tab:</b> Pinch or Finger gun gestures, Game mode, scroll speed, <b>Calibrate</b> (fits the clicks to your hand), a status badge in the screen corner, and start when your computer starts.</li>
         <li><b>Every monitor.</b> The cursor moves across all your screens.</li>
         <li><b>Tray icon.</b> Close the window and it keeps running near the clock (Windows and Linux).</li>
-        <li><b>Ctrl+Alt+H</b> pauses and resumes from anywhere. The camera turns off while paused.</li>
+        <li><b>Ctrl+Alt+H</b> pauses and resumes from anywhere.</li>
         <li><b>Private.</b> Hand tracking runs on your computer. Your camera feed is never uploaded.</li>
       </ul>
     </div>
@@ -450,13 +475,12 @@
       <div class="card" data-os="win">
         <h3>Windows</h3>
         <ol>
-          <li>Open <b>GhostMouse-Setup.exe</b> (<a href="#install">three clicks, shown above</a>). Windows 10 and 11.</li>
-          <li>The Ghost Mouse window opens. Closing it keeps it running in the tray near the clock. <b>Ctrl+Alt+H</b> pauses.</li>
-          <li>Newer versions install over the old one and keep your settings.</li>
+          <li>Open <b>GhostMouse-Setup.exe</b> (<a href="#install">three clicks, shown above</a>). Windows 10 and 11, 64-bit.</li>
+          <li>The Ghost Mouse window opens with a quick tour of the gestures, then a 20-second check fits the clicks to your hand. Closing the window keeps it running in the tray near the clock.</li>
+          <li>When a new version is out, the app shows a banner: click it and run the new installer. Your settings stay.</li>
         </ol>
         <a class="btn primary" href="https://github.com/FINLABPH/ghostmouse/releases/latest/download/GhostMouse-Setup.exe">Download for Windows</a>
-        <p class="small" style="margin:0" data-size="GhostMouse-Setup.exe" data-prefix="Installer, "></p>
-        <p class="small" style="margin-top:10px">No install: <a href="https://github.com/FINLABPH/ghostmouse/releases/latest/download/HandMouse-Windows.zip">portable zip</a> (unzip, double-click <b>HandMouse.exe</b>).</p>
+        <p class="small foot"><span data-size="GhostMouse-Setup.exe" data-prefix="Installer, " data-suffix=". "></span>No install? <a href="https://github.com/FINLABPH/ghostmouse/releases/latest/download/HandMouse-Windows.zip">Portable zip</a>: unzip, double-click <b>HandMouse.exe</b>.</p>
       </div>
       <div class="card" data-os="mac">
         <h3>macOS</h3>
@@ -466,7 +490,7 @@
           <li>Then allow <b>Camera</b> and <b>Accessibility</b> for it in the same place.</li>
         </ol>
         <a class="btn primary" href="https://github.com/FINLABPH/ghostmouse/releases/latest/download/HandMouse-macOS.zip">Download for macOS</a>
-        <p class="small" style="margin:0">Intel Mac? <a href="https://github.com/FINLABPH/ghostmouse/releases/latest/download/HandMouse-macOS-Intel.zip">Download the Intel version</a>.</p>
+        <p class="small foot">Intel Mac? <a href="https://github.com/FINLABPH/ghostmouse/releases/latest/download/HandMouse-macOS-Intel.zip">Download the Intel version</a>.</p>
       </div>
       <div class="card" data-os="linux">
         <h3>Linux</h3>
@@ -477,6 +501,7 @@
           <li>The tray icon needs a desktop with a system tray / AppIndicator support.</li>
         </ol>
         <a class="btn primary" href="https://github.com/FINLABPH/ghostmouse/releases/latest/download/HandMouse-Linux.tar.gz">Download for Linux</a>
+        <p class="small foot">64-bit x86 (Intel / AMD).</p>
       </div>
     </div>
     <p class="small" style="margin-top:20px">All versions: <a href="https://github.com/FINLABPH/ghostmouse/releases">release page</a> · Source code: <a href="https://github.com/FINLABPH/ghostmouse">GitHub</a></p>
@@ -493,11 +518,15 @@
       <details><summary>Does my camera video leave my computer?</summary>
         <p>No. Hand tracking runs on your computer and the video is never uploaded or saved. The only thing the app sends over the internet is a once-a-day check for a newer version, which you can turn off in the app.</p></details>
       <details><summary>How do I uninstall it?</summary>
-        <p>Windows: Settings → Apps → Installed apps → Ghost Mouse → Uninstall. It also removes the "start when I sign in" setting. Mac: drag HandMouse.app to the Trash. Linux: delete the HandMouse file.</p></details>
+        <p>Windows: open Settings → Apps, find Ghost Mouse in the list and choose Uninstall. It also removes the "start when I sign in" setting. Mac: drag HandMouse.app to the Trash. Linux: delete the HandMouse folder.</p></details>
       <details><summary>How do I update?</summary>
-        <p>The app tells you in its window when a new version is out. Download the installer again and run it: it replaces the old version and keeps your settings.</p></details>
+        <p>When a new version is out, the app shows a banner at the top of its window (and the tray menu offers the download). Click it, download the installer and run it: it replaces the old version and keeps your settings.</p></details>
       <details><summary>What do I need?</summary>
-        <p>Any webcam (the one built into a laptop is fine) and Windows 10 or 11 (64-bit), macOS, or Linux with X11.</p></details>
+        <p>Any webcam (the one built into a laptop is fine) and Windows 10 or 11 (64-bit), macOS, or Linux with X11. No admin rights, no account.</p></details>
+      <details><summary>Clicks don't register, or the cursor feels too fast or slow</summary>
+        <p>Open <b>Settings → Calibrate</b> in the app: a 20-second check fits the clicks to your hand. Change the cursor speed with the <b>Speed</b> slider. Good, even light on your hand helps the camera most.</p></details>
+      <details><summary>How do I stop it in a hurry?</summary>
+        <p>Make a fist to freeze the cursor, or press <b>Ctrl+Alt+H</b> to pause (the camera turns off). Press it again to resume. Your normal mouse and touchpad keep working the whole time.</p></details>
       <details><summary>Can't install apps on this computer?</summary>
         <p>Use the <a href="https://github.com/FINLABPH/ghostmouse/releases/latest/download/HandMouse-Windows.zip">portable zip</a>: unzip it and double-click <b>HandMouse.exe</b>. Nothing is installed.</p></details>
     </div>
