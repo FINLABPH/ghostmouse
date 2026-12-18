@@ -25,6 +25,11 @@ import threading
 import time
 import urllib.request
 
+if sys.platform == "win32":
+    # Windows' default camera backend (Media Foundation) takes 10-30 s to open some webcams
+    # with its hardware transforms on; without them it opens in about a second.
+    os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
+
 import cv2
 import numpy as np
 import mediapipe as mp
@@ -89,7 +94,8 @@ def notify(msg, title=APP_NAME):
                 check=False, timeout=600)
         elif sys.platform == "win32":
             import ctypes
-            ctypes.windll.user32.MessageBoxW(None, msg, title, 0x30)  # MB_ICONWARNING
+            # MB_ICONWARNING | MB_SETFOREGROUND: not hidden behind other windows
+            ctypes.windll.user32.MessageBoxW(None, msg, title, 0x30 | 0x10000)
         else:
             import tkinter
             from tkinter import messagebox
@@ -130,6 +136,12 @@ def set_dpi_aware():
     if sys.platform != "win32":
         return
     import ctypes
+    try:
+        # per-monitor aware v2 (Windows 10 1703+): also sharp, right-sized message boxes
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:  # noqa: BLE001 - older Windows
+        pass
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)  # per-monitor aware (Win 8.1+)
     except Exception:
@@ -996,6 +1008,60 @@ def acquire_single_instance():
         return False
 
 
+_SHOW_EVENT = "Local\\GhostMouseShow"
+
+
+def signal_running_instance():
+    """Windows: ask the copy that is already running to show its window (e.g. the desktop
+    shortcut was double-clicked while it waits in the tray, where Windows 11 hides its icon).
+    True if it was asked."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenEventW.restype = ctypes.c_void_p
+        h = k32.OpenEventW(0x0002, False, _SHOW_EVENT)  # EVENT_MODIFY_STATE
+        if not h:
+            return False
+        try:
+            # let it come to the front: only the app the user just started may do that
+            ctypes.WinDLL("user32").AllowSetForegroundWindow(-1)  # ASFW_ANY
+            return bool(k32.SetEvent(ctypes.c_void_p(h)))
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def listen_for_show(callback):
+    """Windows: call callback (on a background thread) each time signal_running_instance()
+    is used by a second launch. Returns the thread, or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateEventW.restype = ctypes.c_void_p
+        k32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+        k32.WaitForSingleObject.restype = ctypes.c_uint32
+        h = k32.CreateEventW(None, False, False, _SHOW_EVENT)  # auto-reset
+        if not h:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+
+    def run():
+        while k32.WaitForSingleObject(h, 0xFFFFFFFF) == 0:  # INFINITE, WAIT_OBJECT_0
+            try:
+                callback()
+            except Exception:  # noqa: BLE001
+                pass
+    t = threading.Thread(target=run, daemon=True, name="show-listener")
+    t.start()
+    return t
+
+
 # ---------------------------------------------------------------- start at login
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _LINUX_DESKTOP = os.path.join(os.path.expanduser("~"), ".config", "autostart", "ghostmouse.desktop")
@@ -1023,6 +1089,43 @@ def autostart_enabled():
         return os.path.exists(_MAC_PLIST if sys.platform == "darwin" else _LINUX_DESKTOP)
     except OSError:
         return False
+
+
+def _in_temp_folder(path):
+    """Is path inside the temp folder? E.g. HandMouse.exe started from inside the zip:
+    Windows unpacks it to %TEMP% and deletes it later."""
+    try:
+        tmp = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
+        return os.path.normcase(os.path.realpath(path)).startswith(tmp.rstrip("\\/") + os.sep)
+    except (OSError, ValueError):
+        return False
+
+
+def _command_exe(cmd):
+    """The program a Run-key command starts: '"C:\\a b\\x.exe" --minimized' -> 'C:\\a b\\x.exe'."""
+    cmd = str(cmd).strip()
+    if cmd.startswith('"'):
+        return cmd[1:].split('"', 1)[0]
+    return cmd.split(" ", 1)[0]
+
+
+def repair_autostart():
+    """Windows app: "Start when computer starts" runs the exe by its full path. If the user
+    moved the app (the portable exe) since turning it on, that path is gone and nothing
+    starts at sign-in: point it at this copy instead."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as k:
+            cmd, _ = winreg.QueryValueEx(k, "GhostMouse")
+        exe = _command_exe(cmd)
+        if exe and not os.path.exists(exe) and not _in_temp_folder(sys.executable):
+            set_autostart(True)
+            return True
+    except OSError:
+        pass
+    return False
 
 
 def set_autostart(on):
@@ -1405,6 +1508,42 @@ def _win_ctrl_alt_down():
     return bool(u.GetAsyncKeyState(0x11) & 0x8000) and bool(u.GetAsyncKeyState(0x12) & 0x8000)
 
 
+def _win_hotkey(state):
+    """Windows: Ctrl+Alt+H registered with the system (RegisterHotKey). Unlike a keyboard
+    hook it doesn't see every key typed in every app (no typing lag while the app is busy,
+    nothing for antivirus to mistake for a keylogger) and can't get stuck after
+    Ctrl+Alt+Del. Returns the thread, or None if another app already took Ctrl+Alt+H."""
+    import ctypes
+    from ctypes import wintypes
+    ready, result = threading.Event(), {}
+
+    def run():
+        try:
+            u = ctypes.WinDLL("user32", use_last_error=True)
+            u.RegisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)
+            u.GetMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                      wintypes.UINT, wintypes.UINT)
+            # MOD_ALT | MOD_CONTROL | MOD_NOREPEAT, the H key: WM_HOTKEY arrives on this thread
+            result["ok"] = bool(u.RegisterHotKey(None, 1, 0x0001 | 0x0002 | 0x4000, 0x48))
+        except Exception:  # noqa: BLE001
+            result["ok"] = False
+        finally:
+            ready.set()
+        if not result["ok"]:
+            return
+        msg = wintypes.MSG()
+        while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == 0x0312 and not result.get("gave_up"):  # WM_HOTKEY
+                state.toggle_pause()
+
+    t = threading.Thread(target=run, daemon=True, name="hotkey")
+    t.start()
+    if not ready.wait(2.0):
+        result["gave_up"] = True  # too slow: the keyboard listener takes over
+        return None
+    return t if result["ok"] else None
+
+
 def start_hotkey(state, mods_down=None):
     """Ctrl+Alt+H pauses/resumes from anywhere, even if hand control misbehaves.
     Matches the physical H key: with Ctrl held, many systems report it as a control
@@ -1413,6 +1552,9 @@ def start_hotkey(state, mods_down=None):
     after Ctrl+Alt+Del or locking the screen their key-up never reaches us, and every "h"
     typed afterwards would otherwise toggle pause."""
     if mods_down is None and sys.platform == "win32":
+        hk = _win_hotkey(state)
+        if hk is not None:
+            return hk
         mods_down = _win_ctrl_alt_down
     try:
         from pynput import keyboard
@@ -1855,6 +1997,17 @@ def _mix(c1, c2, t):
     return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(a, b))
 
 
+def ui_scale(root):
+    """How many times bigger than at 100 % display scaling (96 dpi) to draw sizes given in
+    pixels. Tk enlarges text by itself (font sizes are in points) but not pixel sizes, so on
+    Windows at 150 % the text no longer fit its boxes and was cut off. 1.0 at normal DPI."""
+    try:
+        s = float(root.tk.call("tk", "scaling")) * 72 / 96
+    except Exception:  # noqa: BLE001
+        return 1.0
+    return min(s, 3.0) if s >= 1.15 else 1.0
+
+
 class StatusBadge:
     """Optional tiny always-on-top badge in the bottom-right screen corner that shows what
     the hand is doing while the window is hidden. It must never take focus or catch clicks:
@@ -1864,9 +2017,11 @@ class StatusBadge:
     H = 34
     KEY = "#010203"  # Windows: this colour is see-through (the pill's rounded corners)
 
-    def __init__(self, root, font):
+    def __init__(self, root, font, scale=1.0):
         import tkinter as tk
         self.root, self.shown, self.drawn = root, False, None
+        self.s = scale
+        self.H = round(self.H * scale)
         self.top = top = tk.Toplevel(root)
         top.withdraw()
         top.overrideredirect(True)
@@ -1893,11 +2048,18 @@ class StatusBadge:
     def _click_through(self):
         try:
             import ctypes
-            u = ctypes.windll.user32
+            u = ctypes.WinDLL("user32")  # own copy: argtypes here don't affect pynput's calls
+            P = ctypes.c_void_p
+            u.GetParent.argtypes, u.GetParent.restype = (P,), P
+            get = getattr(u, "GetWindowLongPtrW", u.GetWindowLongW)  # 32-bit Windows: no ...Ptr
+            put = getattr(u, "SetWindowLongPtrW", u.SetWindowLongW)
+            get.argtypes, get.restype = (P, ctypes.c_int), ctypes.c_ssize_t
+            put.argtypes, put.restype = (P, ctypes.c_int, ctypes.c_ssize_t), ctypes.c_ssize_t
+            # Tk draws in a child window; the top-level window (its parent) gets the styles
             hwnd = u.GetParent(self.top.winfo_id()) or self.top.winfo_id()
             GWL_EXSTYLE, LAYERED, TRANSPARENT, TOOL, NOACTIVATE = -20, 0x80000, 0x20, 0x80, 0x8000000
-            style = u.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            u.SetWindowLongW(hwnd, GWL_EXSTYLE, style | LAYERED | TRANSPARENT | TOOL | NOACTIVATE)
+            style = get(hwnd, GWL_EXSTYLE)
+            put(hwnd, GWL_EXSTYLE, style | LAYERED | TRANSPARENT | TOOL | NOACTIVATE)
         except Exception:  # noqa: BLE001 - cosmetic
             pass
 
@@ -1912,7 +2074,8 @@ class StatusBadge:
             return
         self.drawn = (text, color)
         c, H = self.canvas, self.H
-        W = int(self.root.tk.call("font", "measure", self.font, text)) + 46
+        px = self._px
+        W = int(self.root.tk.call("font", "measure", self.font, text)) + px(46)
         c.configure(width=W)
         self._place(W)
         c.delete("all")
@@ -1923,13 +2086,16 @@ class StatusBadge:
         c.create_rectangle(r, 1, W - r, H - 2, fill=fill, outline="")
         c.create_line(r, 1, W - r, 1, fill=edge)
         c.create_line(r, H - 2, W - r, H - 2, fill=edge)
-        c.create_oval(13, r - 5, 23, r + 5, fill=color, outline="")
-        c.create_text(31, r, text=text, anchor="w", fill="#e9eaf2", font=self.font)
+        c.create_oval(px(13), r - px(5), px(23), r + px(5), fill=color, outline="")
+        c.create_text(px(31), r, text=text, anchor="w", fill="#e9eaf2", font=self.font)
+
+    def _px(self, n):
+        return round(n * self.s)
 
     def _place(self, w):
         """Bottom-right corner of the main screen, above the taskbar."""
-        x = self.root.winfo_screenwidth() - w - 18
-        y = self.root.winfo_screenheight() - self.H - 64
+        x = self.root.winfo_screenwidth() - w - self._px(18)
+        y = self.root.winfo_screenheight() - self.H - self._px(64)
         self.top.geometry(f"{w}x{self.H}+{x}+{y}")
 
     def hide(self):
@@ -1981,6 +2147,13 @@ class ControlPanel:
         self.cal_pending = not cfg.get("setup_done") and not cfg.get("calibration")
 
         self.root = root = tk.Tk()
+        # Windows at 125-200 % display scaling: draw pixel sizes bigger too (fonts already are)
+        self.s = ui_scale(root)
+        if self.s != 1.0:
+            global PREVIEW_W
+            PREVIEW_W = self.px(ControlPanel.CAM_W)  # the tracker makes pictures this wide
+            self.CAM_W, self.CAM_H = PREVIEW_W, PREVIEW_W * 3 // 4
+            self.SIDE_W = self.px(ControlPanel.SIDE_W)
         root.title(APP_NAME)
         root.configure(bg=self.BG)
         root.resizable(False, False)
@@ -2004,6 +2177,10 @@ class ControlPanel:
         root.after(3000, self.check_updates)
 
     # ---------------------------------------------------------- look
+    def px(self, n):
+        """n pixels at 100 % display scaling, in real pixels."""
+        return round(n * self.s)
+
     def font(self, size=10, bold=False, underline=False):
         win = sys.platform == "win32"
         return ("Segoe UI" if win else "Helvetica", size if win else size + 1,
@@ -2024,33 +2201,36 @@ class ControlPanel:
         st.configure("Bar.TLabel", background=B, foreground=M)
         st.configure("Head.TLabel", background=B, foreground=T, font=self.font(15, True))
         st.configure("Section.TLabel", background=P, foreground=T, font=self.font(10, True))
-        st.configure("TButton", background=P, foreground=T, bordercolor=L, padding=(10, 4),
+        px = self.px
+        st.configure("TButton", background=P, foreground=T, bordercolor=L, padding=(px(10), px(4)),
                      focuscolor=A)
         st.map("TButton", background=[("disabled", P), ("active", HOVER)],
                foreground=[("disabled", "#5c6078")], bordercolor=[("disabled", "#22253a")])
         st.configure("Accent.TButton", background=A, foreground="white", bordercolor=A)
         st.map("Accent.TButton", background=[("active", "#6b5bf0")])
-        st.configure("Big.TButton", background=A, foreground="white", bordercolor=A, padding=(18, 6),
+        st.configure("Big.TButton", background=A, foreground="white", bordercolor=A, padding=(px(18), px(6)),
                      font=self.font(11, True))
         st.map("Big.TButton", background=[("active", "#6b5bf0")])
         st.configure("Resume.TButton", background=self.WARN, foreground="#1a1206", bordercolor=self.WARN,
-                     padding=(18, 6), font=self.font(11, True))
+                     padding=(px(18), px(6)), font=self.font(11, True))
         st.map("Resume.TButton", background=[("active", "#ffb948")])
         st.configure("Tab.TButton", background=P, foreground=M, bordercolor=P, lightcolor=P,
-                     darkcolor=P, padding=(14, 5), font=self.font(10, True))
+                     darkcolor=P, padding=(px(14), px(5)), font=self.font(10, True))
         st.map("Tab.TButton", background=[("active", HOVER)], foreground=[("active", T)],
                lightcolor=[("active", HOVER)], darkcolor=[("active", HOVER)])
         on = _mix(P, A, 0.25)
         st.configure("TabOn.TButton", background=on, foreground=T, bordercolor=A, lightcolor=on,
-                     darkcolor=on, padding=(14, 5), font=self.font(10, True))
+                     darkcolor=on, padding=(px(14), px(5)), font=self.font(10, True))
         st.map("TabOn.TButton", background=[("active", on)])
         st.configure("TCheckbutton", background=P, foreground=T, indicatorbackground=B,
-                     indicatorforeground="white", indicatorcolor=B, focuscolor=P)
+                     indicatorforeground="white", indicatorcolor=B, focuscolor=P,
+                     indicatorsize=px(10))
         st.map("TCheckbutton", indicatorcolor=[("selected", A)], indicatorbackground=[("selected", A)],
                background=[("active", P)], foreground=[("disabled", "#5c6078")])
         st.configure("Bar.TCheckbutton", background=B, foreground=M)
         st.map("Bar.TCheckbutton", background=[("active", B)])
-        st.configure("Horizontal.TScale", background=P, troughcolor=B)
+        st.configure("Horizontal.TScale", background=P, troughcolor=B, arrowsize=px(14),
+                     sliderlength=px(30))
         st.configure("Title.TLabel", background=P, foreground=T, font=self.font(13, True))
         st.configure("Hint.TLabel", background=P, foreground=self.OK)
         st.configure("Cal.Horizontal.TProgressbar", troughcolor=B, background=A, bordercolor=L,
@@ -2066,7 +2246,7 @@ class ControlPanel:
         ttk.Label(top, text=APP_NAME, style="Head.TLabel").pack(side="left")
         self.pause_btn = ttk.Button(top, text="Pause", style="Big.TButton", width=8, command=self.toggle_pause)
         self.pause_btn.pack(side="right")
-        self.pill = tk.Canvas(top, width=10, height=30, bg=self.BG, highlightthickness=0, bd=0)
+        self.pill = tk.Canvas(top, width=10, height=self.px(30), bg=self.BG, highlightthickness=0, bd=0)
         self.pill.pack(side="right", padx=(0, 12))
 
         # "Update available" banner, shown by show_update() when there is a newer release
@@ -2083,7 +2263,7 @@ class ControlPanel:
         box.pack()
         box.pack_propagate(False)
         self.preview = tk.Label(box, bg="#000000", fg=self.MUTED, text="", font=self.font(10),
-                                justify="center", wraplength=self.CAM_W - 40)
+                                justify="center", wraplength=self.CAM_W - self.px(40))
         self.preview.pack(fill="both", expand=True)
         row = ttk.Frame(left, style="Panel.TFrame")
         row.pack(fill="x", pady=(6, 4))
@@ -2117,7 +2297,7 @@ class ControlPanel:
         self._show_hand()
         label(1, "Move with")
         self.ptr_btns = seg(1, (("hand", "Whole hand"), ("finger", "Index finger")), self.set_pointer)
-        self.ptr_hint = ttk.Label(grid, text="", style="Muted.TLabel", wraplength=self.CAM_W - 8,
+        self.ptr_hint = ttk.Label(grid, text="", style="Muted.TLabel", wraplength=self.CAM_W - self.px(8),
                                   justify="left")
         self.ptr_hint.grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 6))
         self._show_pointer()
@@ -2173,7 +2353,7 @@ class ControlPanel:
         for _ in range(len(GESTURES)):
             f = tk.Frame(page, bg=self.PANEL)
             f.pack(fill="x", pady=1)
-            bar = tk.Frame(f, bg=self.PANEL, width=3)
+            bar = tk.Frame(f, bg=self.PANEL, width=self.px(3))
             bar.pack(side="left", fill="y")
             name = tk.Label(f, bg=self.PANEL, fg=self.TEXT, font=self.font(10, True), anchor="w", padx=8)
             name.pack(side="top", fill="x", pady=(5, 0))
@@ -2184,7 +2364,7 @@ class ControlPanel:
 
     def _build_settings(self, page):
         tk, ttk = self.tk, self.ttk
-        W = self.SIDE_W - 30
+        W = self.SIDE_W - self.px(30)
 
         def head(text, top=12):
             f = ttk.Frame(page, style="Panel.TFrame")
@@ -2207,7 +2387,7 @@ class ControlPanel:
         ttk.Label(page, text="Turns the in-game camera like a real mouse, with steady speed "
                   "(no acceleration)." if RAW_MOUSE else "Not available on this computer.",
                   style="Muted.TLabel",
-                  wraplength=W - 28).pack(anchor="w", padx=(20, 0))
+                  wraplength=W - self.px(28)).pack(anchor="w", padx=(20, 0))
         if not RAW_MOUSE:
             gcb.state(["disabled"])
 
@@ -2384,6 +2564,12 @@ class ControlPanel:
             b.configure(style="Accent.TButton" if self.hand_var.get() == name else "TButton")
 
     def set_autostart(self, on):
+        if on and getattr(sys, "frozen", False) and _in_temp_folder(sys.executable):
+            notify("Ghost Mouse is running from inside the zip file, from a temporary folder "
+                   "that Windows deletes later.\n\nExtract HandMouse.exe to a folder first "
+                   "(for example Documents), start it from there, then turn this on.")
+            self.auto_var.set(autostart_enabled())
+            return
         try:
             set_autostart(on)
         except Exception as e:  # noqa: BLE001
@@ -2461,7 +2647,7 @@ class ControlPanel:
 
     def _cal_screen(self, kicker, title, body, buttons, rows=(), progress=False, notes=()):
         """Rebuild the setup panel. buttons: (text, command, "accent" | "normal" | "right")."""
-        ttk, c, W = self.ttk, self.calib, self.SIDE_W - 32
+        ttk, c, W = self.ttk, self.calib, self.SIDE_W - self.px(32)
         for w in c.winfo_children():
             w.destroy()
         bar = ttk.Frame(c, style="Panel.TFrame")
@@ -2476,7 +2662,7 @@ class ControlPanel:
             f = ttk.Frame(c, style="Panel.TFrame")
             f.pack(fill="x", pady=(6, 0))
             ttk.Label(f, text=name, style="Section.TLabel", width=9).pack(side="left", anchor="n")
-            ttk.Label(f, text=what, style="Muted.TLabel", wraplength=W - 86, justify="left").pack(side="left")
+            ttk.Label(f, text=what, style="Muted.TLabel", wraplength=W - self.px(86), justify="left").pack(side="left")
         self.cal_bar = self.cal_hint = None
         if progress:
             self.cal_bar = ttk.Progressbar(c, style="Cal.Horizontal.TProgressbar", maximum=1.0, length=W)
@@ -2640,16 +2826,17 @@ class ControlPanel:
         if self._status_drawn == (text, color):
             return
         self._status_drawn = (text, color)
-        c, H, f = self.pill, 30, self.font(10, True)
-        w = self.root.tk.call("font", "measure", f, text) + 44
+        px = self.px
+        c, H, f = self.pill, px(30), self.font(10, True)
+        w = self.root.tk.call("font", "measure", f, text) + px(44)
         c.configure(width=w)
         c.delete("all")
         fill = _mix(self.BG, color, 0.2)
         for x in (0, w - H):
             c.create_oval(x, 0, x + H - 1, H - 1, fill=fill, outline="")
         c.create_rectangle(H // 2, 0, w - H // 2, H - 1, fill=fill, outline="")
-        c.create_oval(12, H // 2 - 5, 22, H // 2 + 5, fill=color, outline="")
-        c.create_text(30, H // 2, text=text, anchor="w", fill=color, font=f)
+        c.create_oval(px(12), H // 2 - px(5), px(22), H // 2 + px(5), fill=color, outline="")
+        c.create_text(px(30), H // 2, text=text, anchor="w", fill=color, font=f)
 
     def _update_badge(self, info=None):
         want = self.state.indicator and not self.state.quit
@@ -2659,7 +2846,7 @@ class ControlPanel:
             return
         if self.badge is None:
             try:
-                self.badge = StatusBadge(self.root, self.font(10, True))
+                self.badge = StatusBadge(self.root, self.font(10, True), self.s)
             except Exception as e:  # noqa: BLE001 - optional extra
                 print(f"Status badge unavailable: {e}", file=sys.stderr)
                 self.state.indicator = False
@@ -2832,8 +3019,10 @@ def main():
 
     set_dpi_aware()
     if not acquire_single_instance():
-        notify("Ghost Mouse is already running. Look for its icon near the clock.")
+        if not signal_running_instance():  # Windows: the running copy shows its window
+            notify("Ghost Mouse is already running. Look for its icon near the clock.")
         return
+    repair_autostart()
     if _PYNPUT_ERROR is not None:
         hint = ("\n\nOn Linux this needs an X11 session (Wayland is not supported)."
                 if sys.platform.startswith("linux") else "")
@@ -2903,6 +3092,7 @@ def main():
             import threading
             ui = ControlPanel(state, gm, has_tray, start_hidden=args.minimized)
             state.on_change = lambda: ui.post("refresh")  # called from other threads
+            listen_for_show(lambda: ui.post("show"))  # started again: show this window
             if has_tray:
                 try:
                     ui.tray = make_tray(state, gm, ui.post)
