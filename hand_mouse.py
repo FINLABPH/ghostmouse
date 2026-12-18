@@ -1380,6 +1380,7 @@ class AppState:
         self.measure = None       # latest GestureMouse.measure() of the hand (+ "t"), for calibration
         self.update_tag = None    # newer release to offer in the tray menu, set by the window
         self.error = None         # why tracking stopped, if it stopped because of an error
+        self.indicator = False    # on-screen status badge on (app setting), set by the window
         self.on_change = lambda: None  # set by the UI/tray to refresh their display
 
     def toggle_pause(self):
@@ -1507,10 +1508,14 @@ class HandTracker:
                 m.close()
 
 
+PREVIEW_W = 352  # width of the app window's camera picture
+
+
 def preview_picture(frame, lm, gm, fps):
     """Small annotated RGB picture of the (mirrored, BGR) camera frame for the app window."""
     h, w = frame.shape[:2]
-    view = cv2.resize(frame, (400, int(400 * h / w)), interpolation=cv2.INTER_AREA)  # draw small: cheaper
+    view = cv2.resize(frame, (PREVIEW_W, int(PREVIEW_W * h / w)),
+                      interpolation=cv2.INTER_AREA)  # draw small: cheaper
     draw(view, lm, gm.state, False, None, fps,
          gm.scroll_ref if gm.state == "scroll" else None, gm.SCROLL_DEADZONE, label=False,
          edge=gm.EDGE if gm.mode == "relative" else 0.0, gliding=gm.gliding)
@@ -1744,101 +1749,207 @@ def make_tray(state, gm, post):
     import pystray
     from pystray import Menu, MenuItem as Item
 
-    def set_hand(name):
-        def pick(icon, item):
-            post("hand", name)
-        return Item(f"{name} hand", pick, checked=lambda it: state.hand == name, radio=True)
+    def radio(label, kind, value, current):
+        return Item(label, lambda i, it: post(kind, value), checked=lambda it: current() == value, radio=True)
 
     def speed_item(label, table, attr):
-        def pick(icon, item):
-            post(attr, table[label])
-        return Item(label, pick, checked=lambda it: abs(getattr(gm, attr) - table[label]) < 1e-6, radio=True)
-
-    def toggle_autostart(icon, item):
-        post("autostart", not autostart_enabled())
+        return Item(label, lambda i, it: post(attr, table[label]),
+                    checked=lambda it: abs(getattr(gm, attr) - table[label]) < 1e-6, radio=True)
 
     return pystray.Icon(
         "GhostMouse", tray_image(state.paused), APP_NAME,
         menu=Menu(
             Item("Open Ghost Mouse", lambda i, it: post("show"), default=True),
+            Item(lambda it: "Resume  (Ctrl+Alt+H)" if state.paused else "Pause  (Ctrl+Alt+H)",
+                 lambda i, it: post("pause")),
             Menu.SEPARATOR,
-            Item("Pause  (Ctrl+Alt+H)", lambda i, it: post("pause"),
-                 checked=lambda it: state.paused),
-            Item("Hand", Menu(set_hand("Right"), set_hand("Left"))),
-            Item("Move with", Menu(
-                Item("Whole hand", lambda i, it: post("pointer", "hand"),
-                     checked=lambda it: gm.pointer == "hand", radio=True),
-                Item("Index finger", lambda i, it: post("pointer", "finger"),
-                     checked=lambda it: gm.pointer == "finger", radio=True))),
-            Item("Gesture style", Menu(
-                Item("Pinch", lambda i, it: post("style", "pinch"),
-                     checked=lambda it: gm.style == "pinch", radio=True),
-                Item("Trigger (games)", lambda i, it: post("style", "trigger"),
-                     checked=lambda it: gm.style == "trigger", radio=True))),
+            Item("Hand", Menu(radio("Right hand", "hand", "Right", lambda: state.hand),
+                              radio("Left hand", "hand", "Left", lambda: state.hand))),
+            Item("Move with", Menu(radio("Whole hand", "pointer", "hand", lambda: gm.pointer),
+                                   radio("Index finger (wrist resting)", "pointer", "finger",
+                                         lambda: gm.pointer))),
+            Item("Cursor speed", Menu(*[speed_item(n, SPEEDS, "speed") for n in SPEEDS])),
+            Menu.SEPARATOR,
+            Item("Gestures", Menu(radio("Pinch (everyday)", "style", "pinch", lambda: gm.style),
+                                  radio("Finger gun (games)", "style", "trigger", lambda: gm.style))),
             Item("Game mode", lambda i, it: post("game", not gm.game), checked=lambda it: gm.game,
                  enabled=RAW_MOUSE),
-            Item("Cursor speed", Menu(*[speed_item(n, SPEEDS, "speed") for n in SPEEDS])),
             Item("Scroll speed", Menu(*[speed_item(n, SCROLL_SPEEDS, "scroll_speed") for n in SCROLL_SPEEDS])),
-            Item("Start when computer starts", toggle_autostart, checked=lambda it: autostart_enabled()),
+            Item("Status badge on screen", lambda i, it: post("indicator", not state.indicator),
+                 checked=lambda it: state.indicator),
+            Item("Start when computer starts", lambda i, it: post("autostart", not autostart_enabled()),
+                 checked=lambda it: autostart_enabled()),
+            Item("Calibrate...", lambda i, it: post("calibrate")),
             Menu.SEPARATOR,
-            Item(lambda it: f"Update available: {state.update_tag}", lambda i, it: post("download"),
+            Item(lambda it: f"Download update ({state.update_tag})", lambda i, it: post("download"),
                  visible=lambda it: bool(state.update_tag)),
-            Item("Quit", lambda i, it: post("quit")),
+            Item("Quit Ghost Mouse", lambda i, it: post("quit")),
         ))
 
 
 # ---------------------------------------------------------------- app window
-# One line each, so the window fits small screens (the first-run tour explains more).
+# One line each (the first-run tour explains more). The window highlights the row of the
+# gesture it is seeing right now: GUIDE_ROW maps the engine's state to a row.
 GESTURES_TRIGGER = [
-    ("Point with your index", "Aim / move (finger gun)."),
-    ("Thumb down on index", "Left button: hold to shoot."),
+    ("Finger gun, move it", "Aim / move the cursor."),
+    ("Thumb down on index", "Left button (hold to shoot)."),
     ("Middle finger up too", "Right button (aim sights)."),
     ("Index + pinky up, tilt", "Scroll (switch weapons)."),
-    ("Fist", "Freeze, move hand back."),
+    ("Make a fist", "Freeze, move hand back."),
     ("Hand at the side edge", "Keep turning that way."),
 ]
 
 GESTURES = [
     ("Open hand, move it", "Move. Flick to go far."),
-    ("Thumb + index pinch", "Left click. Hold to drag."),
-    ("Thumb + middle pinch", "Right click."),
-    ("Peace sign, tilt + hold", "Scroll up / down / sideways."),
-    ("Fist", "Freeze, move hand back."),
-    ("Hand at the side edge", "Glide on (other monitor)."),
+    ("Pinch thumb + index", "Click. Hold to drag."),
+    ("Pinch thumb + middle", "Right click."),
+    ("Peace sign, tilt", "Scroll up / down / sideways."),
+    ("Make a fist", "Freeze, move hand back."),
+    ("Hand at the side edge", "Glide on to the next screen."),
 ]
+
+GUIDE_ROW = {"move": 0, "aim": 0, "click": 1, "drag": 1, "shoot": 1, "right click": 2,
+             "aim (right)": 2, "scroll": 3, "clutch (fist)": 4, "gliding": 5}
 
 TOUR = {  # first-run quick tour: the essentials, before calibrating
     "pinch": [
-        ("Move", "Hold your hand up, palm to the camera, and move it like on a trackpad. "
+        ("Move", "Palm to the camera, move your hand like on a trackpad. "
                  "Slow is precise, a flick goes far."),
-        ("Click", "Pinch thumb + index. Keep pinching to drag. Thumb + middle = right click."),
+        ("Click", "Pinch thumb + index (keep pinching to drag). Thumb + middle = right click."),
         ("Scroll", "Peace sign, then tilt your hand up or down and hold."),
-        ("Re-center", "Make a fist: the cursor freezes while you move your hand back."),
+        ("Re-center", "Make a fist: the cursor stays put while you move your hand back."),
     ],
     "trigger": [
         ("Aim", "Point your index finger like a finger gun, thumb up, and move it."),
         ("Shoot", "Press your thumb down onto the index finger (held = button held). "
-                  "Raise the middle finger too for the right button."),
+                  "Middle finger up too = right button."),
         ("Scroll", "Index + pinky up, then tilt and hold."),
-        ("Re-center", "Make a fist: the cursor freezes while you move your hand back."),
+        ("Re-center", "Make a fist: the cursor stays put while you move your hand back."),
     ],
 }
 
 STATUS_TEXT = {
-    "move": "Tracking your hand", "click": "Click", "drag": "Dragging", "right click": "Right click",
-    "scroll": "Scrolling", "clutch (fist)": "Cursor frozen (fist)", "no hand": "Show your hand to the camera",
+    "move": "Tracking", "click": "Click", "drag": "Dragging", "right click": "Right click",
+    "scroll": "Scrolling", "clutch (fist)": "Cursor frozen (fist)", "no hand": "No hand in view",
     "aim": "Aiming", "shoot": "Left button down", "aim (right)": "Right button down",
-    "calibrating": "Setting up - mouse paused",
+    "calibrating": "Setting up", "gliding": "Gliding to the edge",
     "no camera": "Camera not found or in use - retrying",
 }
 
 
+def _mix(c1, c2, t):
+    """Colour t of the way from c1 to c2 ("#rrggbb")."""
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(a, b))
+
+
+class StatusBadge:
+    """Optional tiny always-on-top badge in the bottom-right screen corner that shows what
+    the hand is doing while the window is hidden. It must never take focus or catch clicks:
+    on Windows it is made click-through (WS_EX_TRANSPARENT) and never activated; elsewhere
+    the window manager ignores it (override-redirect), it is small and out of the way."""
+
+    H = 34
+    KEY = "#010203"  # Windows: this colour is see-through (the pill's rounded corners)
+
+    def __init__(self, root, font):
+        import tkinter as tk
+        self.root, self.shown, self.drawn = root, False, None
+        self.top = top = tk.Toplevel(root)
+        top.withdraw()
+        top.overrideredirect(True)
+        self.win = sys.platform == "win32"
+        bg = self.KEY if self.win else "#0d0e14"
+        try:
+            top.attributes("-topmost", True)
+            if self.win:
+                top.attributes("-transparentcolor", bg)
+        except tk.TclError:
+            pass
+        self.canvas = tk.Canvas(top, width=120, height=self.H, bg=bg, highlightthickness=0, bd=0)
+        self.canvas.pack()
+        self.font = font
+        self._place(120)
+        if self.win:
+            # Mapped once (see-through), then shown / hidden by transparency only: mapping
+            # a window again could activate it and take the focus from a game.
+            top.attributes("-alpha", 0.0)
+            top.deiconify()
+            top.update_idletasks()
+            self._click_through()
+
+    def _click_through(self):
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            hwnd = u.GetParent(self.top.winfo_id()) or self.top.winfo_id()
+            GWL_EXSTYLE, LAYERED, TRANSPARENT, TOOL, NOACTIVATE = -20, 0x80000, 0x20, 0x80, 0x8000000
+            style = u.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            u.SetWindowLongW(hwnd, GWL_EXSTYLE, style | LAYERED | TRANSPARENT | TOOL | NOACTIVATE)
+        except Exception:  # noqa: BLE001 - cosmetic
+            pass
+
+    def show(self, text, color):
+        if not self.shown:
+            if self.win:
+                self.top.attributes("-alpha", 0.92)
+            else:
+                self.top.deiconify()
+            self.shown = True
+        if self.drawn == (text, color):
+            return
+        self.drawn = (text, color)
+        c, H = self.canvas, self.H
+        W = int(self.root.tk.call("font", "measure", self.font, text)) + 46
+        c.configure(width=W)
+        self._place(W)
+        c.delete("all")
+        fill, edge = _mix("#0d0e14", color, 0.22), _mix("#0d0e14", color, 0.6)
+        r = H // 2
+        for x in (0, W - H):  # rounded pill: two circles and a rectangle
+            c.create_oval(x + 1, 1, x + H - 2, H - 2, fill=fill, outline=edge)
+        c.create_rectangle(r, 1, W - r, H - 2, fill=fill, outline="")
+        c.create_line(r, 1, W - r, 1, fill=edge)
+        c.create_line(r, H - 2, W - r, H - 2, fill=edge)
+        c.create_oval(13, r - 5, 23, r + 5, fill=color, outline="")
+        c.create_text(31, r, text=text, anchor="w", fill="#e9eaf2", font=self.font)
+
+    def _place(self, w):
+        """Bottom-right corner of the main screen, above the taskbar."""
+        x = self.root.winfo_screenwidth() - w - 18
+        y = self.root.winfo_screenheight() - self.H - 64
+        self.top.geometry(f"{w}x{self.H}+{x}+{y}")
+
+    def hide(self):
+        if not self.shown:
+            return
+        if self.win:
+            self.top.attributes("-alpha", 0.0)
+        else:
+            self.top.withdraw()
+        self.shown = False
+
+    def destroy(self):
+        try:
+            self.top.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class ControlPanel:
     """The Ghost Mouse window. Runs on the main thread (Tk requires it). The tracking loop
-    and the tray talk to it only through the post() queue and shared state."""
+    and the tray talk to it only through the post() queue and shared state.
+
+    Layout: a header with the live status and a big Pause button; on the left the camera
+    picture and the everyday settings (hand, move with, speed); on the right a "Gestures"
+    page (the gesture being recognised lights up) and a "Settings" page with the rest.
+    The first-run tour and calibration take the place of the right-hand pages."""
 
     BG, PANEL, LINE, TEXT, MUTED = "#0d0e14", "#161823", "#2a2e42", "#e9eaf2", "#9a9fb8"
-    ACCENT, OK, WARN = "#7c6cff", "#36d6b5", "#f5a524"
+    ACCENT, OK, WARN, BLUE = "#7c6cff", "#36d6b5", "#f5a524", "#4cc2ff"
+    CAM_W, CAM_H = PREVIEW_W, PREVIEW_W * 3 // 4  # camera picture box (fixed: no jumping)
+    SIDE_W = 384  # right-hand pages
 
     def __init__(self, state, gm, has_tray, start_hidden):
         import queue
@@ -1851,7 +1962,10 @@ class ControlPanel:
         self.photo = self.shown = None
         self.cal = None  # CalibrationSession while measuring
         self.update_tag = None  # newer release, if any (see check_updates)
+        self.badge = None  # StatusBadge, when turned on
+        self._status_drawn = self._guide_lit = None
         cfg = load_settings()
+        state.indicator = bool(cfg.get("indicator", False))
         # first launch: offer the tour + calibration as soon as the window is on screen
         self.cal_pending = not cfg.get("setup_done") and not cfg.get("calibration")
 
@@ -1868,6 +1982,10 @@ class ControlPanel:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._style()
         self._build()
+        # Space pauses / resumes (unless a focused button or box wants the Space itself).
+        # Mouse clicks give the focus back to the window so Space keeps meaning "pause".
+        root.bind("<space>", self._space)
+        root.bind("<ButtonRelease-1>", lambda e: root.after_idle(self._refocus), add="+")
         if start_hidden and has_tray:
             root.withdraw()
         self.refresh()
@@ -1875,6 +1993,11 @@ class ControlPanel:
         root.after(3000, self.check_updates)
 
     # ---------------------------------------------------------- look
+    def font(self, size=10, bold=False, underline=False):
+        win = sys.platform == "win32"
+        return ("Segoe UI" if win else "Helvetica", size if win else size + 1,
+                " ".join(w for w, on in (("bold", bold), ("underline", underline)) if on) or "normal")
+
     def _style(self):
         st = self.ttk.Style(self.root)
         try:
@@ -1882,154 +2005,245 @@ class ControlPanel:
         except Exception:  # noqa: BLE001
             pass
         B, P, L, T, M, A = self.BG, self.PANEL, self.LINE, self.TEXT, self.MUTED, self.ACCENT
-        st.configure(".", background=B, foreground=T, fieldbackground=P, bordercolor=L,
-                     font=("Segoe UI", 10) if sys.platform == "win32" else ("Helvetica", 11))
+        HOVER = "#262a3d"
+        st.configure(".", background=B, foreground=T, fieldbackground=P, bordercolor=L, font=self.font())
         st.configure("Panel.TFrame", background=P)
         st.configure("Panel.TLabel", background=P, foreground=T)
         st.configure("Muted.TLabel", background=P, foreground=M)
-        st.configure("Head.TLabel", background=B, foreground=T, font=("Segoe UI", 16, "bold")
-                     if sys.platform == "win32" else ("Helvetica", 18, "bold"))
-        st.configure("Section.TLabel", background=P, foreground=T, font=("Segoe UI", 10, "bold")
-                     if sys.platform == "win32" else ("Helvetica", 11, "bold"))
-        st.configure("Status.TLabel", background=B, foreground=self.OK)
-        st.configure("TButton", background=P, foreground=T, bordercolor=L, padding=(12, 6))
-        st.map("TButton", background=[("active", "#262a3d")])
-        st.configure("Accent.TButton", background=A, foreground="white", bordercolor=A, padding=(14, 8))
+        st.configure("Bar.TLabel", background=B, foreground=M)
+        st.configure("Head.TLabel", background=B, foreground=T, font=self.font(15, True))
+        st.configure("Section.TLabel", background=P, foreground=T, font=self.font(10, True))
+        st.configure("TButton", background=P, foreground=T, bordercolor=L, padding=(10, 4),
+                     focuscolor=A)
+        st.map("TButton", background=[("disabled", P), ("active", HOVER)],
+               foreground=[("disabled", "#5c6078")], bordercolor=[("disabled", "#22253a")])
+        st.configure("Accent.TButton", background=A, foreground="white", bordercolor=A)
         st.map("Accent.TButton", background=[("active", "#6b5bf0")])
-        st.configure("TRadiobutton", background=P, foreground=T, indicatorcolor=B)
-        st.map("TRadiobutton", indicatorcolor=[("selected", A)], background=[("active", P)])
+        st.configure("Big.TButton", background=A, foreground="white", bordercolor=A, padding=(18, 6),
+                     font=self.font(11, True))
+        st.map("Big.TButton", background=[("active", "#6b5bf0")])
+        st.configure("Resume.TButton", background=self.WARN, foreground="#1a1206", bordercolor=self.WARN,
+                     padding=(18, 6), font=self.font(11, True))
+        st.map("Resume.TButton", background=[("active", "#ffb948")])
+        st.configure("Tab.TButton", background=P, foreground=M, bordercolor=P, lightcolor=P,
+                     darkcolor=P, padding=(14, 5), font=self.font(10, True))
+        st.map("Tab.TButton", background=[("active", HOVER)], foreground=[("active", T)],
+               lightcolor=[("active", HOVER)], darkcolor=[("active", HOVER)])
+        on = _mix(P, A, 0.25)
+        st.configure("TabOn.TButton", background=on, foreground=T, bordercolor=A, lightcolor=on,
+                     darkcolor=on, padding=(14, 5), font=self.font(10, True))
+        st.map("TabOn.TButton", background=[("active", on)])
         st.configure("TCheckbutton", background=P, foreground=T, indicatorbackground=B,
-                     indicatorforeground="white", indicatorcolor=B)
+                     indicatorforeground="white", indicatorcolor=B, focuscolor=P)
         st.map("TCheckbutton", indicatorcolor=[("selected", A)], indicatorbackground=[("selected", A)],
-               background=[("active", P)])
+               background=[("active", P)], foreground=[("disabled", "#5c6078")])
+        st.configure("Bar.TCheckbutton", background=B, foreground=M)
+        st.map("Bar.TCheckbutton", background=[("active", B)])
         st.configure("Horizontal.TScale", background=P, troughcolor=B)
-        st.configure("Title.TLabel", background=P, foreground=T, font=("Segoe UI", 13, "bold")
-                     if sys.platform == "win32" else ("Helvetica", 15, "bold"))
+        st.configure("Title.TLabel", background=P, foreground=T, font=self.font(13, True))
         st.configure("Hint.TLabel", background=P, foreground=self.OK)
         st.configure("Cal.Horizontal.TProgressbar", troughcolor=B, background=A, bordercolor=L,
                      lightcolor=A, darkcolor=A)
 
     def _build(self):
         tk, ttk, root = self.tk, self.ttk, self.root
-        top = ttk.Frame(root, padding=(16, 14, 16, 8))
+        root.columnconfigure(0, weight=1)
+
+        # header: name, live status, Pause
+        top = ttk.Frame(root, padding=(16, 12, 16, 10))
         top.grid(row=0, column=0, columnspan=2, sticky="ew")
         ttk.Label(top, text=APP_NAME, style="Head.TLabel").pack(side="left")
-        # "Update available" link, shown by show_update() when there is a newer release
-        self.update_link = tk.Label(top, text="", bg=self.BG, fg=self.ACCENT, cursor="hand2", font=(
-            ("Segoe UI", 10, "underline") if sys.platform == "win32" else ("Helvetica", 11, "underline")))
-        self.update_link.bind("<Button-1>", lambda e: open_releases_page())
-        self.pause_btn = ttk.Button(top, text="Pause", style="Accent.TButton", command=self.toggle_pause)
+        self.pause_btn = ttk.Button(top, text="Pause", style="Big.TButton", width=8, command=self.toggle_pause)
         self.pause_btn.pack(side="right")
-        self.status = ttk.Label(top, text="", style="Status.TLabel")
-        self.status.pack(side="right", padx=12)
+        self.pill = tk.Canvas(top, width=10, height=30, bg=self.BG, highlightthickness=0, bd=0)
+        self.pill.pack(side="right", padx=(0, 12))
 
-        # left: camera
-        cam = ttk.Frame(root, style="Panel.TFrame", padding=12)
-        cam.grid(row=1, column=0, sticky="n", padx=(16, 8), pady=(0, 12))
-        self.preview = tk.Label(cam, bg="#000000", fg=self.MUTED, width=400, height=300,
-                                text="Camera preview off", compound="center")
-        self.preview.pack()
-        row = ttk.Frame(cam, style="Panel.TFrame")
-        row.pack(fill="x", pady=(8, 0))
+        # "Update available" banner, shown by show_update() when there is a newer release
+        self.banner = tk.Frame(root, bg=_mix(self.BG, self.ACCENT, 0.18))
+        self.update_link = tk.Label(self.banner, text="", bg=self.banner["bg"], fg=self.TEXT,
+                                    cursor="hand2", font=self.font(10, underline=True), pady=5)
+        self.update_link.pack(side="left", padx=12)
+        self.update_link.bind("<Button-1>", lambda e: open_releases_page())
+
+        # left: camera + everyday settings
+        left = ttk.Frame(root, style="Panel.TFrame", padding=12)
+        left.grid(row=2, column=0, sticky="nsew", padx=(16, 6), pady=(0, 10))
+        box = tk.Frame(left, bg="#000000", width=self.CAM_W, height=self.CAM_H)
+        box.pack()
+        box.pack_propagate(False)
+        self.preview = tk.Label(box, bg="#000000", fg=self.MUTED, text="", font=self.font(10),
+                                justify="center", wraplength=self.CAM_W - 40)
+        self.preview.pack(fill="both", expand=True)
+        row = ttk.Frame(left, style="Panel.TFrame")
+        row.pack(fill="x", pady=(6, 4))
         self.show_cam = tk.BooleanVar(value=True)
         ttk.Checkbutton(row, text="Show camera", variable=self.show_cam,
                         command=self.refresh).pack(side="left")
         self.fps_label = ttk.Label(row, text="", style="Muted.TLabel")
         self.fps_label.pack(side="right")
 
-        # right: settings + guide
-        right = ttk.Frame(root, style="Panel.TFrame")
-        right.grid(row=1, column=1, sticky="n", padx=(8, 16), pady=(0, 12))
-        self.side = side = ttk.Frame(right, style="Panel.TFrame", padding=14)
-        side.grid(row=0, column=0, sticky="nsew")
-        # calibration / first-run tour: shown in place of the settings (camera stays visible)
-        self.calib = ttk.Frame(right, style="Panel.TFrame", padding=14)
-        self.calib.grid(row=0, column=0, sticky="nsew")
-        side.tkraise()
+        grid = ttk.Frame(left, style="Panel.TFrame")
+        grid.pack(fill="x", pady=(6, 0))
+        grid.columnconfigure(1, weight=1)
 
-        ttk.Label(side, text="Which hand?", style="Section.TLabel").pack(anchor="w")
-        hand_row = ttk.Frame(side, style="Panel.TFrame")
-        hand_row.pack(anchor="w", pady=(6, 14))
+        def label(r, text):
+            ttk.Label(grid, text=text, style="Section.TLabel").grid(row=r, column=0, sticky="w",
+                                                                    padx=(0, 12), pady=4)
+
+        def seg(r, items, cmd):
+            f = ttk.Frame(grid, style="Panel.TFrame")
+            f.grid(row=r, column=1, sticky="w", pady=4)
+            btns = {}
+            for key, text in items:
+                b = ttk.Button(f, text=text, command=lambda k=key: cmd(k))
+                b.pack(side="left", padx=(0, 6))
+                btns[key] = b
+            return btns
+
+        label(0, "Hand")
         self.hand_var = tk.StringVar(value=self.state.hand)
-        self.hand_btns = {}
-        for name in ("Right", "Left"):  # two buttons; the chosen one is highlighted
-            b = ttk.Button(hand_row, text=f"{name} hand", command=lambda n=name: self.set_hand(n))
-            b.pack(side="left", padx=(0, 8))
-            self.hand_btns[name] = b
+        self.hand_btns = seg(0, (("Right", "Right hand"), ("Left", "Left hand")), self.set_hand)
         self._show_hand()
-
-        ttk.Label(side, text="Move with", style="Section.TLabel").pack(anchor="w")
-        ptr_row = ttk.Frame(side, style="Panel.TFrame")
-        ptr_row.pack(anchor="w", pady=(6, 2))
-        self.ptr_btns = {}
-        for key, label in (("hand", "Whole hand"), ("finger", "Index finger")):
-            b = ttk.Button(ptr_row, text=label, command=lambda k=key: self.set_pointer(k))
-            b.pack(side="left", padx=(0, 8))
-            self.ptr_btns[key] = b
-        self.ptr_hint = ttk.Label(side, text="", style="Muted.TLabel", wraplength=300, justify="left")
-        self.ptr_hint.pack(anchor="w", pady=(0, 12))
+        label(1, "Move with")
+        self.ptr_btns = seg(1, (("hand", "Whole hand"), ("finger", "Index finger")), self.set_pointer)
+        self.ptr_hint = ttk.Label(grid, text="", style="Muted.TLabel", wraplength=self.CAM_W - 8,
+                                  justify="left")
+        self.ptr_hint.grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 6))
         self._show_pointer()
+        label(3, "Speed")
+        self.speed_var = tk.DoubleVar(value=self.gm.speed)
+        self._slider(grid, 3, self.speed_var, 0.4, 2.5, "speed")
 
-        ttk.Label(side, text="Gesture style", style="Section.TLabel").pack(anchor="w")
-        sty_row = ttk.Frame(side, style="Panel.TFrame")
-        sty_row.pack(anchor="w", pady=(6, 6))
+        # right: Gestures / Settings pages (and the setup panel in their place)
+        right = ttk.Frame(root, style="Panel.TFrame")
+        right.grid(row=2, column=1, sticky="nsew", padx=(6, 16), pady=(0, 10))
+        right.rowconfigure(1, weight=1)
+        right.columnconfigure(0, weight=1)
+        self.right = right
+        tabs = ttk.Frame(right, style="Panel.TFrame", padding=(12, 12, 12, 0))
+        tabs.grid(row=0, column=0, sticky="ew")
+        self.tabs = tabs
+        self.tab_btns = {}
+        for key, text in (("gestures", "Gestures"), ("settings", "Settings")):
+            b = ttk.Button(tabs, text=text, style="Tab.TButton", command=lambda k=key: self.show_tab(k))
+            b.pack(side="left", padx=(0, 4))
+            self.tab_btns[key] = b
+        self.pages = {k: ttk.Frame(right, style="Panel.TFrame", padding=(14, 10, 14, 12))
+                      for k in ("gestures", "settings")}
+        self.side = self.pages["settings"]  # (older name: the settings)
+        # calibration / first-run tour: shown in place of the pages (camera stays visible)
+        self.calib = ttk.Frame(right, style="Panel.TFrame", padding=14)
+
+        self._build_settings(self.pages["settings"])
+        self._build_gestures(self.pages["gestures"])
+
+        bottom = ttk.Frame(root, padding=(16, 0, 16, 12))
+        bottom.grid(row=3, column=0, columnspan=2, sticky="ew")
+        hint = "Space or Ctrl+Alt+H: pause / resume"
+        if self.has_tray:
+            hint += "  \u00b7  Closing keeps it running in the tray"
+        ttk.Label(bottom, text=hint, style="Bar.TLabel").pack(side="left")
+        ttk.Button(bottom, text="Quit", command=self.quit).pack(side="right")
+
+        # The right side keeps one size whatever is showing (pages, tour, calibration).
+        root.update_idletasks()
+        need = max(p.winfo_reqheight() for p in self.pages.values())
+        right.configure(width=self.SIDE_W, height=max(need + tabs.winfo_reqheight(),
+                                                       left.winfo_reqheight()))
+        right.grid_propagate(False)
+        self.show_tab("gestures")
+
+    def _build_gestures(self, page):
+        tk = self.tk
+        self.guide = page
+        self.guide_rows = []
+        self.guide_head = self.ttk.Label(page, text="", style="Muted.TLabel")
+        self.guide_head.pack(anchor="w", pady=(0, 6))
+        for _ in range(len(GESTURES)):
+            f = tk.Frame(page, bg=self.PANEL)
+            f.pack(fill="x", pady=1)
+            bar = tk.Frame(f, bg=self.PANEL, width=3)
+            bar.pack(side="left", fill="y")
+            name = tk.Label(f, bg=self.PANEL, fg=self.TEXT, font=self.font(10, True), anchor="w", padx=8)
+            name.pack(side="top", fill="x", pady=(5, 0))
+            what = tk.Label(f, bg=self.PANEL, fg=self.MUTED, font=self.font(10), anchor="w", padx=8)
+            what.pack(side="top", fill="x", pady=(0, 5))
+            self.guide_rows.append((f, bar, name, what))
+        self._show_style()
+
+    def _build_settings(self, page):
+        tk, ttk = self.tk, self.ttk
+        W = self.SIDE_W - 30
+
+        def head(text, top=12):
+            f = ttk.Frame(page, style="Panel.TFrame")
+            f.pack(fill="x", pady=(top, 4))
+            ttk.Label(f, text=text, style="Section.TLabel").pack(side="left")
+            return f
+
+        head("Gesture style", top=0)
+        sty_row = ttk.Frame(page, style="Panel.TFrame")
+        sty_row.pack(anchor="w")
         self.style_btns = {}
-        for key, label in (("pinch", "Pinch"), ("trigger", "Trigger (games)")):
-            b = ttk.Button(sty_row, text=label, command=lambda k=key: self.set_style(k))
-            b.pack(side="left", padx=(0, 8))
+        for key, text in (("pinch", "Pinch (everyday)"), ("trigger", "Finger gun (games)")):
+            b = ttk.Button(sty_row, text=text, command=lambda k=key: self.set_style(k))
+            b.pack(side="left", padx=(0, 6))
             self.style_btns[key] = b
         self.game_var = tk.BooleanVar(value=self.gm.game)
-        gcb = ttk.Checkbutton(side, text="Game mode (raw mouse for games, no acceleration)",
+        gcb = ttk.Checkbutton(page, text="Game mode (for 3D games)",
                               variable=self.game_var, command=lambda: self.set_game(self.game_var.get()))
-        gcb.pack(anchor="w", pady=(0, 12))
+        gcb.pack(anchor="w", pady=(8, 0))
+        ttk.Label(page, text="Turns the in-game camera like a real mouse, with steady speed "
+                  "(no acceleration)." if RAW_MOUSE else "Not available on this computer.",
+                  style="Muted.TLabel",
+                  wraplength=W - 28).pack(anchor="w", padx=(20, 0))
         if not RAW_MOUSE:
             gcb.state(["disabled"])
 
-        self.speed_var = tk.DoubleVar(value=self.gm.speed)
+        f = head("Scroll speed")
         self.scroll_var = tk.DoubleVar(value=self.gm.scroll_speed)
-        self._slider(side, "Cursor speed", self.speed_var, 0.4, 2.5, "speed")
-        self._slider(side, "Scroll speed", self.scroll_var, 0.3, 3.0, "scroll_speed")
+        self._slider(page, None, self.scroll_var, 0.3, 3.0, "scroll_speed", value_parent=f)
 
-        self.auto_var = tk.BooleanVar(value=autostart_enabled())
-        opt_row = ttk.Frame(side, style="Panel.TFrame")
-        opt_row.pack(fill="x", pady=(0, 12))
-        ttk.Checkbutton(opt_row, text="Start when computer starts", variable=self.auto_var,
-                        command=lambda: self.set_autostart(self.auto_var.get())).pack(side="left")
-        self.upd_var = tk.BooleanVar(value=load_settings().get("update_check", True) is not False)
-        ttk.Checkbutton(opt_row, text="Check for updates", variable=self.upd_var,
-                        command=lambda: self.set_update_check(self.upd_var.get())).pack(side="right")
-
-        fit = ttk.Frame(side, style="Panel.TFrame")
-        fit.pack(fill="x")
-        ttk.Label(fit, text="Fit to your hand", style="Section.TLabel").pack(side="left")
-        self.fit_label = ttk.Label(fit, text="", style="Muted.TLabel")
+        f = head("Fit to your hand")
+        self.fit_label = ttk.Label(f, text="", style="Muted.TLabel")
         self.fit_label.pack(side="right")
-        fit_row = ttk.Frame(side, style="Panel.TFrame")
-        fit_row.pack(anchor="w", pady=(6, 0))
-        ttk.Button(fit_row, text="Calibrate", command=self.open_calibration).pack(side="left", padx=(0, 8))
+        fit_row = ttk.Frame(page, style="Panel.TFrame")
+        fit_row.pack(anchor="w")
+        ttk.Button(fit_row, text="Calibrate", command=self.open_calibration).pack(side="left", padx=(0, 6))
         self.reset_btn = ttk.Button(fit_row, text="Reset to defaults", command=self.reset_calibration)
         self.reset_btn.pack(side="left")
         self._show_fit()
 
-        ttk.Label(cam, text="Gestures", style="Section.TLabel").pack(anchor="w", pady=(14, 2))
-        self.guide = ttk.Frame(cam, style="Panel.TFrame")
-        self.guide.pack(fill="x")
-        self._show_style()
+        head("Options")
+        self.badge_var = tk.BooleanVar(value=self.state.indicator)
+        ttk.Checkbutton(page, text="Status badge in the screen corner", variable=self.badge_var,
+                        command=lambda: self.set_indicator(self.badge_var.get())).pack(anchor="w")
+        self.auto_var = tk.BooleanVar(value=autostart_enabled())
+        ttk.Checkbutton(page, text="Start when the computer starts", variable=self.auto_var,
+                        command=lambda: self.set_autostart(self.auto_var.get())).pack(anchor="w", pady=(4, 0))
+        self.upd_var = tk.BooleanVar(value=load_settings().get("update_check", True))
+        ttk.Checkbutton(page, text="Check for updates", variable=self.upd_var,
+                        command=lambda: self.set_update_check(self.upd_var.get())).pack(
+                            anchor="w", pady=(4, 0))
+        ver = "development version" if VERSION == "dev" else f"version {VERSION}"
+        ttk.Label(page, text=f"Ghost Mouse {ver}", style="Muted.TLabel", wraplength=W).pack(
+            anchor="w", pady=(10, 0))
 
-        bottom = ttk.Frame(root, padding=(16, 0, 16, 14))
-        bottom.grid(row=2, column=0, columnspan=2, sticky="ew")
-        hint = ("Ctrl+Alt+H pauses from anywhere. Closing this window keeps Ghost Mouse running "
-                "in the tray." if self.has_tray else "Ctrl+Alt+H pauses from anywhere.")
-        ttk.Label(bottom, text=hint, foreground=self.MUTED).pack(side="left")
-        ttk.Button(bottom, text="Quit", command=self.quit).pack(side="right")
-
-    def _slider(self, parent, title, var, lo, hi, attr):
+    def _slider(self, parent, row, var, lo, hi, attr, value_parent=None):
+        """Speed slider. row: grid row in parent (label in column 0), or None to pack it."""
         ttk = self.ttk
-        head = ttk.Frame(parent, style="Panel.TFrame")
-        head.pack(fill="x")
-        ttk.Label(head, text=title, style="Section.TLabel").pack(side="left")
-        val = ttk.Label(head, text="", style="Muted.TLabel")
-        val.pack(side="right")
+        if row is None:
+            val = ttk.Label(value_parent, text="", style="Muted.TLabel")
+            val.pack(side="right")
+            s = ttk.Scale(parent, from_=lo, to=hi, variable=var)
+            s.pack(fill="x")
+        else:
+            f = ttk.Frame(parent, style="Panel.TFrame")
+            f.grid(row=row, column=1, sticky="ew", pady=4)
+            s = ttk.Scale(f, from_=lo, to=hi, variable=var)
+            s.pack(side="left", fill="x", expand=True)
+            val = ttk.Label(f, text="", style="Muted.TLabel", width=6, anchor="e")
+            val.pack(side="left", padx=(8, 0))
 
         def changed(_=None):
             v = round(var.get(), 2)
@@ -2039,11 +2253,38 @@ class ControlPanel:
         def saved(_=None):
             save_settings(**{attr: round(var.get(), 2)})
             self.update_tray()
-        s = ttk.Scale(parent, from_=lo, to=hi, variable=var, command=changed, length=300)
-        s.pack(fill="x", pady=(2, 12))
+        s.configure(command=changed)
         s.bind("<ButtonRelease-1>", saved)
         changed()
         setattr(self, f"_{attr}_label", changed)
+
+    def show_tab(self, key):
+        if self.state.calibrating:
+            return
+        self.tab = key
+        for k, p in self.pages.items():
+            if k == key:
+                p.grid(row=1, column=0, sticky="nsew")
+            else:
+                p.grid_remove()
+        for k, b in self.tab_btns.items():
+            b.configure(style="TabOn.TButton" if k == key else "Tab.TButton")
+
+    # ---------------------------------------------------------- keyboard
+    def _space(self, event):
+        w = self.root.focus_get()
+        if w is not None and w.winfo_class() in ("TButton", "TCheckbutton", "TScale"):
+            return None  # Tab-focused control: Space presses it, as usual
+        self.toggle_pause()
+        return "break"
+
+    def _refocus(self):
+        try:
+            w = self.root.focus_get()
+            if w is not None and w.winfo_toplevel() is self.root:
+                self.root.focus_set()
+        except Exception:  # noqa: BLE001 - e.g. a closed menu
+            pass
 
     # ---------------------------------------------------------- actions
     def post(self, *msg):
@@ -2079,16 +2320,36 @@ class ControlPanel:
         save_settings(game=self.gm.game)
         self.update_tray()
 
+    def set_indicator(self, on):
+        self.state.indicator = bool(on)
+        self.badge_var.set(self.state.indicator)
+        save_settings(indicator=self.state.indicator)
+        self._update_badge()
+        self.update_tray()
+
     def _show_style(self):
         for key, b in self.style_btns.items():
             b.configure(style="Accent.TButton" if self.gm.style == key else "TButton")
-        for w in self.guide.winfo_children():
-            w.destroy()
-        for g, what in (GESTURES_TRIGGER if self.gm.style == "trigger" else GESTURES):
-            f = self.ttk.Frame(self.guide, style="Panel.TFrame")
-            f.pack(fill="x", pady=2)
-            self.ttk.Label(f, text=g, style="Panel.TLabel", width=21).pack(side="left", anchor="n")
-            self.ttk.Label(f, text=what, style="Muted.TLabel", wraplength=210, justify="left").pack(side="left")
+        trigger = self.gm.style == "trigger"
+        self.guide_head.configure(text="Finger-gun gestures (for games)" if trigger
+                                  else "Pinch gestures. The one I see lights up.")
+        for (f, bar, name, what), (g, desc) in zip(self.guide_rows, GESTURES_TRIGGER if trigger else GESTURES):
+            name.configure(text=g)
+            what.configure(text=desc)
+        self._guide_lit = None
+
+    def _light_guide(self, row):
+        if row == self._guide_lit:
+            return
+        self._guide_lit = row
+        lit_bg = _mix(self.PANEL, self.ACCENT, 0.2)
+        for i, (f, bar, name, what) in enumerate(self.guide_rows):
+            on = i == row
+            bg = lit_bg if on else self.PANEL
+            f.configure(bg=bg)
+            bar.configure(bg=self.ACCENT if on else self.PANEL)
+            name.configure(bg=bg)
+            what.configure(bg=bg, fg=self.TEXT if on else self.MUTED)
 
     def set_pointer(self, key):
         if key not in ("hand", "finger"):
@@ -2102,9 +2363,9 @@ class ControlPanel:
         for key, b in self.ptr_btns.items():
             b.configure(style="Accent.TButton" if self.gm.pointer == key else "TButton")
         self.ptr_hint.configure(text=(
-            "Rest your wrist and steer with your fingertip. Least arm movement."
+            "Rest your wrist and steer with your fingertip: the least arm movement."
             if self.gm.pointer == "finger" else
-            "Move your whole hand, like a trackpad."))
+            "Move your whole hand, like on a trackpad."))
 
     def _show_hand(self):
         for name, b in self.hand_btns.items():
@@ -2138,10 +2399,10 @@ class ControlPanel:
     def show_update(self, tag):
         self.update_tag = self.state.update_tag = tag
         if tag:
-            self.update_link.configure(text=f"Update available: {tag} \u2014 Download")
-            self.update_link.pack(side="left", padx=(14, 0), pady=(4, 0))
+            self.update_link.configure(text=f"A new version is ready: {tag} \u2014 click to download")
+            self.banner.grid(row=1, column=0, columnspan=2, sticky="ew", padx=16, pady=(0, 10))
         else:
-            self.update_link.pack_forget()
+            self.banner.grid_remove()
         self.update_tray()
 
     # ---------------------------------------------------------- calibration
@@ -2156,7 +2417,7 @@ class ControlPanel:
         self._show_fit()
 
     def open_calibration(self, first_run=False):
-        """Show the setup panel (tour on first run) in place of the settings. Mouse control
+        """Show the setup panel (tour on first run) in place of the pages. Mouse control
         is paused while it is open; the camera is turned on if it was paused."""
         if self.state.calibrating:
             return
@@ -2165,7 +2426,10 @@ class ControlPanel:
         self.gm.release_all()
         if self.state.paused:
             self.state.toggle_pause()
-        self.calib.tkraise()
+        self.tabs.grid_remove()
+        for p in self.pages.values():
+            p.grid_remove()
+        self.calib.grid(row=0, column=0, rowspan=2, sticky="nsew")
         self._cal_intro()
         self.refresh()
 
@@ -2174,7 +2438,9 @@ class ControlPanel:
             return
         self.cal = None
         self.state.calibrating = False
-        self.side.tkraise()
+        self.calib.grid_remove()
+        self.tabs.grid()
+        self.show_tab(getattr(self, "tab", "gestures"))
         save_settings(setup_done=True)
         if self.cal_was_paused and not self.state.paused:
             self.state.toggle_pause()
@@ -2183,26 +2449,26 @@ class ControlPanel:
 
     def _cal_screen(self, kicker, title, body, buttons, rows=(), progress=False, notes=()):
         """Rebuild the setup panel. buttons: (text, command, "accent" | "normal" | "right")."""
-        ttk, c, W = self.ttk, self.calib, 360
+        ttk, c, W = self.ttk, self.calib, self.SIDE_W - 32
         for w in c.winfo_children():
             w.destroy()
         bar = ttk.Frame(c, style="Panel.TFrame")
-        bar.pack(side="bottom", fill="x", pady=(14, 0))
+        bar.pack(side="bottom", fill="x", pady=(10, 0))
         for text, cmd, kind in buttons:
-            ttk.Button(bar, text=text, command=cmd, width=-8, style="Accent.TButton" if kind == "accent"
-                       else "TButton").pack(side="right" if kind == "right" else "left", padx=(0, 8))
+            ttk.Button(bar, text=text, command=cmd, width=-6, style="Accent.TButton" if kind == "accent"
+                       else "TButton").pack(side="right" if kind == "right" else "left", padx=(0, 6))
         ttk.Label(c, text=kicker.upper(), style="Muted.TLabel").pack(anchor="w")
-        ttk.Label(c, text=title, style="Title.TLabel", wraplength=W).pack(anchor="w", pady=(2, 8))
+        ttk.Label(c, text=title, style="Title.TLabel", wraplength=W).pack(anchor="w", pady=(0, 6))
         ttk.Label(c, text=body, style="Panel.TLabel", wraplength=W, justify="left").pack(anchor="w")
         for name, what in rows:
             f = ttk.Frame(c, style="Panel.TFrame")
-            f.pack(fill="x", pady=(8, 0))
-            ttk.Label(f, text=name, style="Section.TLabel", width=10).pack(side="left", anchor="n")
-            ttk.Label(f, text=what, style="Muted.TLabel", wraplength=W - 100, justify="left").pack(side="left")
+            f.pack(fill="x", pady=(6, 0))
+            ttk.Label(f, text=name, style="Section.TLabel", width=9).pack(side="left", anchor="n")
+            ttk.Label(f, text=what, style="Muted.TLabel", wraplength=W - 86, justify="left").pack(side="left")
         self.cal_bar = self.cal_hint = None
         if progress:
             self.cal_bar = ttk.Progressbar(c, style="Cal.Horizontal.TProgressbar", maximum=1.0, length=W)
-            self.cal_bar.pack(anchor="w", pady=(18, 6))
+            self.cal_bar.pack(anchor="w", pady=(16, 6))
             self.cal_hint = ttk.Label(c, text="", style="Hint.TLabel", wraplength=W, justify="left")
             self.cal_hint.pack(anchor="w")
         for n in notes:
@@ -2215,8 +2481,8 @@ class ControlPanel:
             self._cal_screen(
                 "Welcome", "Quick tour", f"Ghost Mouse follows your {hand} hand. The basics:",
                 [start, skip], rows=TOUR.get(self.gm.style, TOUR["pinch"]),
-                notes=["Next, a 20-second check fits the clicks to your hand. "
-                       "Mouse control is off until you finish or skip. Ctrl+Alt+H pauses any time."])
+                notes=["Next: a 20-second check fits the clicks to your hand. The mouse "
+                       "ignores your hand until you finish or skip."])
         else:
             buttons = [("Start", self._cal_start, "accent")] + ([("Reset to defaults", self._cal_reset, "normal")]
                                  if is_calibrated(self.gm) else []) + [skip]
@@ -2224,7 +2490,7 @@ class ControlPanel:
                 "Calibrate", "Fit the gestures to your hand",
                 "A 20-second check measures your open hand and how far you close your fingers, "
                 "then sets the click points to match.",
-                buttons, notes=[f"Use your {hand} hand. Mouse control is off until you finish."])
+                buttons, notes=[f"Use your {hand} hand. The mouse ignores your hand until you finish."])
 
     def _cal_reset(self):
         self.reset_calibration()
@@ -2240,7 +2506,7 @@ class ControlPanel:
         self._cal_screen(f"Step {cal.i + 1} of {len(cal.steps)}", title, text,
                          [("Start over", self._cal_start, "normal"),
                           ("Skip", self.close_calibration, "right")], progress=True,
-                         notes=["Watch your hand in the camera view. The mouse doesn't react "
+                         notes=["Watch your hand in the camera picture. The mouse doesn't react "
                                 "to it until you finish."])
 
     def _cal_tick(self):
@@ -2275,7 +2541,7 @@ class ControlPanel:
             verdict = (f"Your {what} stops a little short of the standard click point, "
                        "so clicking is now easier for you.")
         elif on < d_on - 0.03:
-            verdict = (f"You close your fingers fully, so the click point is a bit tighter "
+            verdict = ("You close your fingers fully, so the click point is a bit tighter "
                        "now: fewer accidental clicks.")
         else:
             verdict = "Your hand is close to the standard settings; only small adjustments."
@@ -2319,6 +2585,8 @@ class ControlPanel:
                 self.tray.stop()
             except Exception:  # noqa: BLE001
                 pass
+        if self.badge is not None:
+            self.badge.destroy()
         self.root.destroy()
 
     def update_tray(self):
@@ -2332,17 +2600,66 @@ class ControlPanel:
         except Exception:  # noqa: BLE001
             pass
 
+    # ---------------------------------------------------------- live status
+    def status_info(self):
+        """(short text, colour, gesture-guide row or None) for what is happening now."""
+        st, gm = self.state, self.gm
+        if st.quit:
+            return "Stopped", self.WARN, None
+        if st.paused:
+            return "Paused", self.WARN, None
+        if st.calibrating:
+            return ("Setting up \u00b7 show your hand" if gm.state == "no hand" else "Setting up",
+                    self.WARN, None)
+        if not st.fps:
+            return "Starting camera\u2026", self.MUTED, None
+        s = gm.state
+        if s == "no hand":
+            return f"No hand \u00b7 show your {st.hand.lower()} hand", self.MUTED, None
+        if s in ("move", "aim") and getattr(gm, "gliding", False):
+            s = "gliding"
+        color = (self.OK if s in ("move", "aim") else self.BLUE if s == "scroll"
+                 else "#b9bdd6" if s == "clutch (fist)" else self.ACCENT)
+        return STATUS_TEXT.get(s, s), color, GUIDE_ROW.get(s)
+
+    def _draw_pill(self, text, color):
+        if self._status_drawn == (text, color):
+            return
+        self._status_drawn = (text, color)
+        c, H, f = self.pill, 30, self.font(10, True)
+        w = self.root.tk.call("font", "measure", f, text) + 44
+        c.configure(width=w)
+        c.delete("all")
+        fill = _mix(self.BG, color, 0.2)
+        for x in (0, w - H):
+            c.create_oval(x, 0, x + H - 1, H - 1, fill=fill, outline="")
+        c.create_rectangle(H // 2, 0, w - H // 2, H - 1, fill=fill, outline="")
+        c.create_oval(12, H // 2 - 5, 22, H // 2 + 5, fill=color, outline="")
+        c.create_text(30, H // 2, text=text, anchor="w", fill=color, font=f)
+
+    def _update_badge(self, info=None):
+        want = self.state.indicator and not self.state.quit
+        if not want:
+            if self.badge is not None:
+                self.badge.hide()
+            return
+        if self.badge is None:
+            try:
+                self.badge = StatusBadge(self.root, self.font(10, True))
+            except Exception as e:  # noqa: BLE001 - optional extra
+                print(f"Status badge unavailable: {e}", file=sys.stderr)
+                self.state.indicator = False
+                return
+        text, color, _ = info or self.status_info()
+        self.badge.show(text, color)
+
     # ---------------------------------------------------------- updates
     def refresh(self):
         """Update everything that depends on shared state."""
         paused = self.state.paused
-        self.pause_btn.configure(text="Resume" if paused else "Pause")
-        if paused:
-            self.status.configure(text="Paused (camera off)", foreground=self.WARN)
-        elif self.state.quit:
-            self.status.configure(text="Stopped", foreground=self.WARN)
-        else:
-            self.refresh_status_light()
+        self.pause_btn.configure(text="Resume" if paused else "Pause",
+                                 style="Resume.TButton" if paused else "Big.TButton")
+        self.refresh_status_light()
         if self.hand_var.get() != self.state.hand:
             self.hand_var.set(self.state.hand)
             self._show_hand()
@@ -2379,6 +2696,12 @@ class ControlPanel:
                     self.set_style(arg)
                 elif kind == "game":
                     self.set_game(arg)
+                elif kind == "indicator":
+                    self.set_indicator(arg)
+                elif kind == "calibrate":
+                    self.show()
+                    self.cal_pending = False
+                    self.open_calibration()
                 elif kind in ("speed", "scroll_speed"):
                     setattr(self.gm, kind, arg)
                     (self.speed_var if kind == "speed" else self.scroll_var).set(arg)
@@ -2415,6 +2738,8 @@ class ControlPanel:
         self.state.publish = (visible and (self.show_cam.get() or self.state.calibrating)
                               and not self.state.paused)
         self._cal_tick()
+        if self.state.indicator or self.badge is not None:
+            self._update_badge()
         if visible:
             self.refresh_status_light()
             frame = self.state.frame
@@ -2422,22 +2747,25 @@ class ControlPanel:
                 if frame is not self.shown:  # the tracker makes new pictures less often than this runs
                     from PIL import Image, ImageTk
                     self.photo = ImageTk.PhotoImage(Image.fromarray(frame))
-                    self.preview.configure(image=self.photo, text="", width=frame.shape[1], height=frame.shape[0])
+                    self.preview.configure(image=self.photo, text="")
                     self.shown = frame
             else:
                 self.photo = self.shown = None
-                text = ("Paused" if self.state.paused else "Starting camera..."
-                        if self.show_cam.get() or self.state.calibrating else "Camera preview off")
-                self.preview.configure(image="", text=text, width=55, height=17)
-            self.fps_label.configure(text=f"{self.state.fps:.0f} fps \u00b7 {self.state.lag_ms:.0f} ms"
-                                     if self.state.publish else "")
+                if self.state.paused:
+                    text = "Paused \u2014 the camera is off.\n\nPress Resume or Space to carry on."
+                elif self.show_cam.get() or self.state.calibrating:
+                    text = "Starting the camera\u2026"
+                else:
+                    text = "Camera picture hidden.\nGhost Mouse is still working."
+                self.preview.configure(image="", text=text)
+            self.fps_label.configure(text=f"{self.state.fps:.0f} fps \u00b7 {self.state.lag_ms:.0f} ms delay"
+                                     if self.state.publish and self.state.fps else "")
         return True
 
     def refresh_status_light(self):
-        if not self.state.paused and not self.state.quit:
-            st = "calibrating" if self.state.calibrating and self.gm.state != "no hand" else self.gm.state
-            self.status.configure(text=STATUS_TEXT.get(st, st), foreground=(
-                self.MUTED if st == "no hand" else self.WARN if st == "calibrating" else self.OK))
+        text, color, row = self.status_info()
+        self._draw_pill(text, color)
+        self._light_guide(row)
 
     def run(self):
         self.root.mainloop()

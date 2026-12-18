@@ -182,7 +182,8 @@ while time.monotonic() < t_end:
         pics, last = pics + 1, state.frame
     time.sleep(0.005)
 check(f"preview pictures at most ~{1 / hm.PREVIEW_INTERVAL:.0f} a second ({pics})", 8 <= pics <= 17)
-check("preview picture is 400 wide RGB", last is not None and last.shape[1] == 400 and last.shape[2] == 3)
+check(f"preview picture is {hm.PREVIEW_W} wide RGB",
+      last is not None and last.shape[1] == hm.PREVIEW_W and last.shape[2] == 3)
 scene["hands"] = []
 time.sleep(0.8)
 n0 = model.frames

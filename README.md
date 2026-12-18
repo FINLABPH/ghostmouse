@@ -36,14 +36,17 @@ Running from source never checks.
 
 ## Using it
 Open Ghost Mouse and its window appears:
-- **Camera view** with your hand drawn on it, and what it's doing right now
-- **Pause / Resume** (the camera turns off while paused)
-- **Which hand?** Right hand or Left hand
-- **Move with:** Whole hand, or **Index finger** (rest your wrist and steer with your fingertip:
-  the least arm movement)
-- **Cursor speed** and **Scroll speed** sliders
-- **Start when computer starts**
-- A gesture guide
+- At the top, a **status light** that says what it sees right now (*Tracking*, *Click*,
+  *Scrolling*, *No hand - show your right hand*, *Paused*...) and a big **Pause / Resume**
+  button (the camera turns off while paused; **Space** in the window does the same)
+- **Camera view** with your hand drawn on it
+- **Hand:** Right or Left - **Move with:** Whole hand, or **Index finger** (rest your wrist and
+  steer with your fingertip: the least arm movement) - **Speed**
+- **Gestures** tab: the gesture guide; the gesture it's seeing right now lights up
+- **Settings** tab: gesture style (*Pinch* for everyday use, *Finger gun* for games),
+  **Game mode**, scroll speed, **Calibrate** (fit the clicks to your hand), an optional
+  **status badge** in the screen corner (shows click / drag / scroll / paused while the window
+  is closed), **Start when the computer starts** and **Check for updates**
 
 Your choices are remembered. Closing the window keeps Ghost Mouse running in the tray (Windows/Linux):
 click the tray icon to open the window again, or right-click it for quick settings and **Quit**.
@@ -67,7 +70,7 @@ relative to your hand's size, so it feels the same whether you sit close to the 
 Works across all your monitors.
 
 ## Gaming: Trigger style + Game mode
-Choose **Gesture style → Trigger (games)** and tick **Game mode** (Windows/Linux):
+In **Settings** choose **Finger gun (games)** and tick **Game mode** (Windows/Linux):
 
 | Gesture | Action |
 |---|---|
