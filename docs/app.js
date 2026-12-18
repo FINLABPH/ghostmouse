@@ -27,8 +27,38 @@ const store = {
   card.classList.add("mine");
   card.querySelector("h3").insertAdjacentHTML("beforeend", '<span class="tag">Your computer</span>');
   const link = card.querySelector("a.btn");
+  const file = link.href.split("/").pop();
   $("heroDl").href = link.href;
   $("heroDl").textContent = link.textContent;
+  // Under the button: what you're getting, and (Windows) where the install steps are.
+  const meta = $("dlMeta");
+  meta.innerHTML = `${file} <span data-size="${file}" data-prefix="· "></span>` +
+    (os === "win" ? ' · <a href="#install">How to install (3 clicks)</a>' : "");
+  meta.hidden = false;
+  if (os === "win") {
+    // The download starts in the background; show the steps for what comes next.
+    $("heroDl").addEventListener("click", () => setTimeout(() => {
+      $("install").scrollIntoView({ block: "start" });
+      $("steps").classList.add("flash");
+      setTimeout(() => $("steps").classList.remove("flash"), 2500);
+    }, 400));
+  }
+})();
+
+// File sizes from the latest release (best effort: the page works without them).
+(async () => {
+  const spans = document.querySelectorAll("[data-size]");
+  if (!spans.length) return;
+  try {
+    const r = await fetch("https://api.github.com/repos/FINLABPH/ghostmouse/releases/latest",
+      { headers: { Accept: "application/vnd.github+json" } });
+    if (!r.ok) return;
+    const sizes = Object.fromEntries(((await r.json()).assets || []).map((a) => [a.name, a.size]));
+    for (const el of spans) {
+      const n = sizes[el.dataset.size];
+      if (n) el.textContent = (el.dataset.prefix || "") + Math.round(n / 1e6) + " MB";
+    }
+  } catch { /* offline or rate-limited: leave the sizes out */ }
 })();
 
 // Demo widgets (work with a normal mouse and keyboard too).

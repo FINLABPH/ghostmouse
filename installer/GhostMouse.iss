@@ -1,12 +1,19 @@
-; Ghost Mouse installer (Inno Setup 6). Built by CI after PyInstaller:
+; Ghost Mouse installer (Inno Setup 6). Built by CI after PyInstaller's --onedir build:
 ;   iscc /DAppVersion=1.0.42 installer\GhostMouse.iss   ->  GhostMouse-Setup.exe in the repo root
 ; Per-user install (no admin prompt) into %LOCALAPPDATA%\Programs\Ghost Mouse.
+;
+; One page: two checkboxes and an Install button. When it's done, setup closes and
+; Ghost Mouse opens by itself. Running a newer installer updates in place (same AppId).
+;
+; It installs the --onedir build (HandMouse.exe + _internal\), not the one-file exe: a one-file
+; exe unpacks ~400 MB into %TEMP% on every start (slow, and leaves _MEI folders behind if it
+; is killed). The onedir build starts straight away and also compresses smaller here.
 
 #ifndef AppVersion
   #define AppVersion "1.0.0"
 #endif
-#ifndef SourceExe
-  #define SourceExe "..\dist\HandMouse.exe"
+#ifndef SourceDir
+  #define SourceDir "..\dist\HandMouse"
 #endif
 #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -27,8 +34,14 @@ VersionInfoDescription=Ghost Mouse Setup
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\Ghost Mouse
 DefaultGroupName=Ghost Mouse
+; Skip every page that only asks the obvious: no welcome, folder, Start-menu-folder or
+; "ready to install" page, and no final page (Ghost Mouse opening is the confirmation).
+; The options page that is left gets an Install button instead of Next.
+DisableWelcomePage=yes
+DisableDirPage=yes
 DisableProgramGroupPage=yes
-DisableDirPage=auto
+DisableReadyPage=yes
+DisableFinishedPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=..\assets\icon.ico
@@ -37,20 +50,34 @@ UninstallDisplayName=Ghost Mouse
 WizardStyle=modern
 OutputDir=..
 OutputBaseFilename=GhostMouse-Setup
-Compression=lzma2
+Compression=lzma2/ultra64
 SolidCompression=yes
+LZMAUseSeparateProcess=yes
 ; the app is closed by KillApp() below; Restart Manager is the fallback if a file is still in use
 CloseApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[Messages]
+; The options page, in plain words
+WizardSelectTasks=Install Ghost Mouse
+SelectTasksDesc=No admin rights needed. It takes about a minute.
+SelectTasksLabel2=Ghost Mouse will be added to your Start menu. Choose your options, then click Install.
+
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "autostart"; Description: "Start Ghost Mouse when I sign in (in the tray)"; GroupDescription: "Startup:"; Flags: unchecked
+; Desktop shortcut: on (easy to find again). Start at sign-in: off, since it turns the camera
+; on by itself; it can be switched on later in the app ("Start when computer starts").
+; Upgrades remember what was picked last time.
+Name: "desktopicon"; Description: "Put a Ghost Mouse shortcut on my desktop"
+Name: "autostart"; Description: "Start Ghost Mouse when I sign in (it waits in the tray near the clock)"; Flags: unchecked
+
+[InstallDelete]
+; An update replaces the whole program folder, so no files from an older version are left over.
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
-Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "HandMouse.exe"; Flags: ignoreversion
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\Ghost Mouse"; Filename: "{app}\HandMouse.exe"
@@ -62,18 +89,29 @@ Name: "{autodesktop}\Ghost Mouse"; Filename: "{app}\HandMouse.exe"; Tasks: deskt
 Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "GhostMouse"; ValueData: """{app}\HandMouse.exe"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{app}\HandMouse.exe"; Description: "{cm:LaunchProgram,Ghost Mouse}"; Flags: nowait postinstall skipifsilent
+; Not a "postinstall" checkbox: there is no final page, Ghost Mouse just opens.
+Filename: "{app}\HandMouse.exe"; StatusMsg: "Starting Ghost Mouse..."; Flags: nowait skipifsilent
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Code]
-// Ghost Mouse keeps running in the tray, which would lock HandMouse.exe. Close it (and the
-// child process a PyInstaller one-file app starts, /T) before files are replaced or removed.
+// Ghost Mouse keeps running in the tray, which would lock its files. Close it (/T: also the
+// child process that older one-file versions started) before files are replaced or removed.
 procedure KillApp();
 var
   Code: Integer;
 begin
   if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM HandMouse.exe', '', SW_HIDE,
           ewWaitUntilTerminated, Code) and (Code = 0) then
-    Sleep(1000);  // let Windows release the file
+    Sleep(1000);  // let Windows release the files
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  // the options page is the last one before installing
+  if CurPageID = wpSelectTasks then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
