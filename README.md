@@ -1,8 +1,9 @@
 # Ghost Mouse
 
-Control your mouse with your right hand using your webcam.
+Turn your webcam into a mouse: move, click, drag and scroll with your bare hand (right or left),
+for work and for games. Free for Windows, macOS and Linux; everything runs on your computer.
 
-**Website and downloads:** https://finlabph.github.io/ghostmouse/
+**Website, downloads and an in-browser demo:** https://finlabph.github.io/ghostmouse/
 
 ## Download (no Python needed)
 Get the file for your computer from the **Releases** page (right side of the repo page):
@@ -11,18 +12,20 @@ Get the file for your computer from the **Releases** page (right side of the rep
   1. Open the downloaded file. If your browser asks, choose **Keep**.
   2. If *Windows protected your PC* appears, click **More info → Run anyway** (the app isn't
      code-signed, so Windows doesn't recognise it yet).
-  3. Click **Install**. No admin rights needed; Ghost Mouse opens by itself when it's done.
+  3. Click **Install**. No admin rights needed; Ghost Mouse opens by itself when it's done,
+     with a quick tour of the gestures and a 20-second check that fits the clicks to your hand.
 
   It installs to your user folder with a Start menu and desktop shortcut (untick the desktop
   one if you like; *start when I sign in* is off unless you tick it). Uninstall from
-  Settings → Apps. Running a newer installer updates it in place and keeps your settings.
+  Settings → Apps. When a new version is out the app shows a banner; running the new installer
+  updates it in place and keeps your settings.
   **Portable** (no install): [`HandMouse-Windows.zip`](https://github.com/FINLABPH/ghostmouse/releases/latest/download/HandMouse-Windows.zip)
   → unzip → double-click `HandMouse.exe` (starts a little slower than the installed app).
 - **macOS (Apple Silicon, M1 and newer)**: `HandMouse-macOS.zip`. **Intel Mac**: `HandMouse-macOS-Intel.zip`.
   Unzip and double-click `HandMouse.app`. The first time, macOS blocks it: open
   System Settings → Privacy & Security, scroll down and click **Open Anyway**.
   Then allow **Camera** and **Accessibility** for it in the same place.
-- **Linux**: `HandMouse-Linux.tar.gz` → extract → `./HandMouse`. Needs an X11 session (not Wayland);
+- **Linux** (x86-64): `HandMouse-Linux.tar.gz` → extract → `./HandMouse`. Needs an X11 session (not Wayland);
   if it complains about `libEGL`, run `sudo apt install libegl1 libgles2`. The tray icon needs a
   desktop with a system tray / AppIndicator support.
 
@@ -41,7 +44,7 @@ Running from source never checks.
 ## Using it
 Open Ghost Mouse and its window appears:
 - At the top, a **status light** that says what it sees right now (*Tracking*, *Click*,
-  *Scrolling*, *No hand - show your right hand*, *Paused*...) and a big **Pause / Resume**
+  *Scrolling*, *No hand · show your right hand*, *Paused*...) and a big **Pause / Resume**
   button (the camera turns off while paused; **Space** in the window does the same)
 - **Camera view** with your hand drawn on it
 - **Hand:** Right or Left - **Move with:** Whole hand, or **Index finger** (rest your wrist and
@@ -73,7 +76,7 @@ Keep your hand low and relaxed: it doesn't need to point at the screen. Movement
 relative to your hand's size, so it feels the same whether you sit close to the camera or far away.
 Works across all your monitors.
 
-## Gaming: Trigger style + Game mode
+## Gaming: Finger gun style + Game mode
 In **Settings** choose **Finger gun (games)** and tick **Game mode** (Windows/Linux):
 
 | Gesture | Action |
@@ -86,7 +89,7 @@ In **Settings** choose **Finger gun (games)** and tick **Game mode** (Windows/Li
 | Hand at the left/right edge | Keep turning |
 
 Game mode sends raw mouse movement like a real mouse (games ignore cursor jumps), with no
-acceleration and lighter smoothing, so your aim stays predictable. Tune it with **Cursor speed**.
+acceleration and lighter smoothing, so your aim stays predictable. Tune it with the **Speed** slider.
 
 ## Options
     --camera 1           use another webcam
@@ -102,6 +105,8 @@ acceleration and lighter smoothing, so your aim stays predictable. Tune it with 
     --autostart on|off   start at login, then exit
 
 ## OS notes
-- **macOS**: allow Camera and Accessibility for your terminal (System Settings → Privacy & Security).
+- **macOS**: when running from source, allow Camera and Accessibility for your terminal
+  (System Settings → Privacy & Security).
 - **Linux**: works on X11. On Wayland, mouse control may be blocked; log in with an X11 session.
 - If it follows the wrong hand, switch **Hand** in the app window.
+- Clicks not registering, or the cursor too fast or slow: **Settings → Calibrate**, and the **Speed** slider.

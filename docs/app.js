@@ -1,5 +1,3 @@
-import { FilesetResolver, HandLandmarker } from "./vendor/vision_bundle.mjs";
-
 const $ = (id) => document.getElementById(id);
 
 // localStorage throws in some privacy modes (e.g. storage/cookies blocked).
@@ -56,7 +54,7 @@ const store = {
     const sizes = Object.fromEntries(((await r.json()).assets || []).map((a) => [a.name, a.size]));
     for (const el of spans) {
       const n = sizes[el.dataset.size];
-      if (n) el.textContent = (el.dataset.prefix || "") + Math.round(n / 1e6) + " MB";
+      if (n) el.textContent = (el.dataset.prefix || "") + Math.round(n / 1e6) + " MB" + (el.dataset.suffix || "");
     }
   } catch { /* offline or rate-limited: leave the sizes out */ }
 })();
@@ -205,6 +203,9 @@ const PINCH_ON = 0.28, PINCH_OFF = 0.40;  // pinch distance / palm size to start
 const CLICK_FREEZE = 0.18;  // seconds the cursor holds still after a press and after a release
 const CONFIRM = 2;          // frames a fist / scroll / right-button pose must persist before it acts
 const LOST_GRACE = 0.3;     // seconds a lost hand keeps its state (a dropped frame shouldn't end a drag)
+const DEADBAND = 0.0025;    // hand movement (fraction of the page width) ignored while the hand is still
+const SPIKE = 0.015;        // a sudden one-frame jump bigger than this (fraction of the frame) waits a frame
+const DRAG_PRECISION = 0.5; // while dragging (pinch style), slow moves get this much of the normal gain
 // Relative movement, like a trackpad.
 const BASE_GAIN = 1.6, MAX_GAIN = 6.0; // cursor px per px of hand motion: slow ... flick
 const REF_PALM = 0.18;      // typical palm length (wrist to middle knuckle), fraction of the frame
@@ -214,15 +215,19 @@ const EDGE = 0.10;          // hand this close to the camera's side edge keeps t
 const GLIDE = 1.2;          // glide speed at the very edge, in page widths per second
 // Joystick scrolling: hold the scroll sign above/below where you started it.
 const SCROLL_DEADZONE = 0.035, SCROLL_MAX_PX = 1400; // px per second at full tilt
+const SCROLL_HDEADZONE = 0.06; // sideways drift allowed before it scrolls sideways (pinch style)
+// [tip, middle joint] of index, middle, ring, pinky
+const FINGERS = [[8, 6], [12, 10], [16, 14], [20, 18]];
 
 const hc = {
   x: innerWidth / 2, y: innerHeight / 2, fx: new OneEuro(), fy: new OneEuro(),
   prevH: null, lastT: null, lastSeen: null, palm: null, aspect: 1, speed: 1,
   pointer: store.get("gm-pointer") === "finger" ? "finger" : "hand", // follow the knuckles or the index tip
   style: store.get("gm-style") === "trigger" ? "trigger" : "pinch",  // pinch gestures or finger gun
-  leftDown: false, leftSince: 0, releasedAt: -1, pressEl: null, dragging: false,
+  leftDown: false, leftSince: 0, leftCount: 0, releasedAt: -1, pressEl: null, dragging: false,
   rightPinched: false, rightCount: 0, rightDown: false, rightConf: 0,
-  pose: null, poseCount: 0, scrollRef: null, gliding: false, hoverEl: null, state: "no hand",
+  pose: null, poseCount: 0, scrollRef: null, scrollRefX: null, scrollAxis: null,
+  band: null, rawH: null, rawV: 0, spikeWait: false, gliding: false, hoverEl: null, state: "no hand",
 };
 
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
@@ -233,19 +238,20 @@ const clickable = (el) => el && el.closest(CLICKABLE);
 
 function elementAt(x, y) { return document.elementFromPoint(x, y); }
 
-function scrollTarget(el) {
+function scrollTarget(el, horizontal = false) {
   for (let n = el; n && n !== document.body; n = n.parentElement) {
-    const oy = getComputedStyle(n).overflowY;
-    if ((oy === "auto" || oy === "scroll") && n.scrollHeight > n.clientHeight) return n;
+    const o = getComputedStyle(n)[horizontal ? "overflowX" : "overflowY"];
+    const more = horizontal ? n.scrollWidth > n.clientWidth : n.scrollHeight > n.clientHeight;
+    if ((o === "auto" || o === "scroll") && more) return n;
   }
   return window;
 }
 
 // Scroll immediately: the page has CSS smooth scrolling, which would otherwise
 // restart a smooth animation on every frame and make hand scrolling lag.
-function scrollNow(target, dy) {
-  try { target.scrollBy({ top: dy, behavior: "instant" }); }
-  catch { target.scrollBy(0, dy); }
+function scrollNow(target, dy, dx = 0) {
+  try { target.scrollBy({ top: dy, left: dx, behavior: "instant" }); }
+  catch { target.scrollBy(dx, dy); }
 }
 
 function pressLeft(now) {
@@ -286,7 +292,8 @@ function rightClick() {
 // Fist: freeze the cursor so the hand can move back to a comfy spot.
 function freeze() {
   releaseLeft(undefined, false);
-  Object.assign(hc, { rightPinched: false, rightCount: 0, rightDown: false, rightConf: 0, scrollRef: null, prevH: null, gliding: false });
+  Object.assign(hc, { leftCount: 0, rightPinched: false, rightCount: 0, rightDown: false, rightConf: 0,
+    scrollRef: null, scrollAxis: null, prevH: null, gliding: false });
   hc.fx.reset(); hc.fy.reset();
 }
 
@@ -301,6 +308,14 @@ function setHover(el) {
   hc.hoverEl?.classList.remove("hover");
   target?.classList.add("hover");
   hc.hoverEl = target;
+}
+
+// All these fingers clearly straight (or clearly bent). Entering a pose needs this; staying in
+// it only the usual test, so a relaxed or tilted hand, whose fingers are half-way, doesn't
+// fall into scrolling or the fist.
+function clearly(lm, fingers, straight) {
+  const k = straight ? 1.2 : 0.95;
+  return fingers.every(([t, p]) => (d(lm[t], lm[0]) > d(lm[p], lm[0]) * k) === straight);
 }
 
 // A fist or scroll pose must be seen CONFIRM frames in a row (one misdetected frame shouldn't act).
@@ -331,30 +346,42 @@ function updatePinch({ lm, now, dt, size, pinchL, pinchR, idx, mid, ring, pinky,
   // Fist: clutch. In a fist the thumb often rests near the curled index tip, so it only
   // counts as a pinch if the index tip reaches out past its knuckle. Mid-drag, only a
   // clearly opened pinch may turn into a fist.
-  const curled = !(idx || mid || ring || pinky);
+  const held = hc.poseCount >= CONFIRM;
+  let curled = !(idx || mid || ring || pinky);
+  if (!(hc.pose === "fist" && held)) curled = curled && clearly(lm, FINGERS, false);
   const reaching = d(lm[8], lm[0]) > d(lm[5], lm[0]);
   const isFist = curled && (hc.leftDown ? pinchL > PINCH_OFF : !(pinchL <= PINCH_OFF && reaching));
   const pose = isFist ? "fist"
-    : idx && mid && !ring && !pinky && !hc.leftDown && pinchL > PINCH_OFF ? "scroll" : "hand";
+    : idx && mid && !ring && !pinky && !hc.leftDown && pinchL > PINCH_OFF
+      && ((hc.pose === "scroll" && held) || (clearly(lm, FINGERS.slice(0, 2), true) && clearly(lm, FINGERS.slice(2), false)))
+      ? "scroll" : "hand";
   if (!confirmPose(pose, "hand")) return hc.state; // not confirmed yet: change nothing
   if (pose === "fist") { freeze(); return "clutch"; }
-  // Peace sign: scroll like a joystick.
+  // Peace sign: scroll like a joystick (up/down, or sideways).
   if (pose === "scroll") {
-    hc.rightPinched = false; hc.rightCount = 0;
-    scrollJoystick(ay, dt);
+    hc.rightPinched = false; hc.rightCount = 0; hc.leftCount = 0;
+    scrollJoystick(ax, ay, dt, true);
     return "scroll";
   }
   hc.scrollRef = null;
 
-  // Left pinch: press / drag / click (only if the thumb is nearer the index than the middle)
-  if (!hc.leftDown && !hc.rightPinched && pinchL < PINCH_ON && pinchL < pinchR) pressLeft(now);
-  else if (hc.leftDown && pinchL > PINCH_OFF) releaseLeft(now);
+  // Left pinch: press / drag / click (only if the thumb is nearer the index than the middle).
+  // Pressing and letting go both need two frames in a row (a drag three), like the app: one
+  // noisy frame, or a hand curling into a fist, must not click or drop a drag.
+  const want = hc.leftDown ? pinchL > PINCH_OFF
+    : !hc.rightPinched && pinchL < PINCH_ON && pinchL < pinchR && reaching;
+  hc.leftCount = want ? hc.leftCount + 1 : 0;
+  const dragging = hc.leftDown && now - hc.leftSince > CLICK_FREEZE;
+  if (hc.leftCount >= CONFIRM + (dragging ? 1 : 0)) {
+    hc.leftCount = 0;
+    if (hc.leftDown) releaseLeft(now); else pressLeft(now);
+  }
 
   // Right pinch: thumb clearly nearer the middle tip than the index, for 2 frames, so
   // closing a left pinch (the thumb passes the middle finger) doesn't right-click.
   if (!hc.leftDown) {
     if (!hc.rightPinched) {
-      if (pinchR < PINCH_ON && pinchR < 0.8 * pinchL) {
+      if (pinchR < PINCH_ON && pinchR < 0.8 * pinchL && d(lm[12], lm[0]) > d(lm[9], lm[0])) {
         if (++hc.rightCount >= CONFIRM) { hc.rightPinched = true; rightClick(); }
       } else hc.rightCount = 0;
     } else if (pinchR > PINCH_OFF) {
@@ -363,9 +390,10 @@ function updatePinch({ lm, now, dt, size, pinchL, pinchR, idx, mid, ring, pinky,
   }
 
   // Hold still right after a press and right after a release (the fingers springing open
-  // shouldn't nudge the cursor off what you clicked), and during a right pinch.
-  const frozen = hc.leftDown && !hc.dragging && now - hc.leftSince < CLICK_FREEZE;
-  let hold = frozen || now - hc.releasedAt < CLICK_FREEZE || hc.rightPinched || hc.rightCount > 0;
+  // shouldn't nudge the cursor off what you clicked), during a right pinch, and while a
+  // press or let-go is being confirmed.
+  const frozen = hc.leftDown && now - hc.leftSince < CLICK_FREEZE;
+  let hold = frozen || now - hc.releasedAt < CLICK_FREEZE || hc.rightPinched || hc.rightCount > 0 || hc.leftCount > 0;
   let px = ax, py = ay;
   if (hc.pointer === "finger") {
     px = lm[8].x; py = lm[8].y;
@@ -374,7 +402,7 @@ function updatePinch({ lm, now, dt, size, pinchL, pinchR, idx, mid, ring, pinky,
   }
   move(px, py, now, dt, size, hold);
 
-  if (hc.leftDown) return hc.dragging ? "drag" : "click";
+  if (hc.leftDown) return frozen ? "click" : "drag";
   if (hc.rightPinched) return "right click";
   return hc.gliding ? "glide" : "move";
 }
@@ -383,30 +411,38 @@ function updatePinch({ lm, now, dt, size, pinchL, pinchR, idx, mid, ring, pinky,
 // up too = right button (held), index + pinky up = scroll, fist = freeze.
 function updateTrigger({ lm, now, dt, size, idx, mid, ring, pinky, ax, ay }) {
   const thumb = Math.min(d(lm[4], lm[6]), d(lm[4], lm[5])) / size;
-  const pose = !(idx || mid || ring || pinky) ? "fist" : idx && pinky && !mid && !ring ? "scroll" : "aim";
+  const held = hc.poseCount >= CONFIRM;
+  const pose = !(idx || mid || ring || pinky) && ((hc.pose === "fist" && held) || clearly(lm, FINGERS, false)) ? "fist"
+    : idx && pinky && !mid && !ring && ((hc.pose === "scroll" && held)
+      || (clearly(lm, [FINGERS[0], FINGERS[3]], true) && clearly(lm, [FINGERS[1], FINGERS[2]], false))) ? "scroll" : "aim";
   if (!confirmPose(pose, "aim")) return hc.state;
   if (pose === "fist") { freeze(); return "clutch"; }
   if (pose === "scroll") {
     releaseLeft(now, false);
-    hc.rightDown = false; hc.rightConf = 0;
-    scrollJoystick(ay, dt);
+    hc.leftCount = 0; hc.rightDown = false; hc.rightConf = 0;
+    scrollJoystick(ax, ay, dt, false);
     return "scroll";
   }
   hc.scrollRef = null;
 
-  // left button: thumb pressed against the side of the index finger
-  if (!hc.leftDown && thumb < TRIG_ON) pressLeft(now);
-  else if (hc.leftDown && thumb > TRIG_OFF) releaseLeft(now);
+  // left button: thumb pressed against the side of the straight index finger, two frames in
+  // a row (curling into a fist folds the thumb over the index too: that's no shot)
+  const want = hc.leftDown ? thumb > TRIG_OFF : thumb < TRIG_ON && clearly(lm, FINGERS.slice(0, 1), true);
+  hc.leftCount = want ? hc.leftCount + 1 : 0;
+  if (hc.leftCount >= CONFIRM) {
+    hc.leftCount = 0;
+    if (hc.leftDown) releaseLeft(now); else pressLeft(now);
+  }
   // right button: middle finger raised next to the index (2 frames to confirm). On a page,
   // pressing it opens the context menu, like a real right button.
-  const wantRight = idx && mid && !ring && !pinky;
+  const wantRight = idx && mid && !ring && !pinky && (hc.rightDown || clearly(lm, [FINGERS[1]], true));
   hc.rightConf = wantRight !== hc.rightDown ? hc.rightConf + 1 : 0;
   if (hc.rightConf >= CONFIRM) {
     hc.rightDown = wantRight; hc.rightConf = 0;
     if (wantRight) rightClick();
   }
 
-  const frozen = hc.leftDown && !hc.dragging && now - hc.leftSince < CLICK_FREEZE;
+  const frozen = hc.leftDown && now - hc.leftSince < CLICK_FREEZE;
   const hold = frozen || now - hc.releasedAt < CLICK_FREEZE;
   const [px, py] = hc.pointer === "finger" ? [lm[8].x, lm[8].y] : [ax, ay];
   move(px, py, now, dt, size, hold);
@@ -417,15 +453,21 @@ function updateTrigger({ lm, now, dt, size, idx, mid, ring, pinky, ax, ay }) {
 }
 
 // Joystick: where you make the scroll sign is neutral. Hold your hand a little above it
-// to keep scrolling up, below to scroll down. Further = faster.
-function scrollJoystick(ay, dt) {
-  if (hc.scrollRef === null) hc.scrollRef = ay;
-  const off = hc.scrollRef - ay;
+// to keep scrolling up, below to scroll down. Further = faster. With sideways (pinch style),
+// holding it to the left/right scrolls sideways. A scroll sticks to the direction it started
+// in until the hand is back at neutral, so drifting sideways while scrolling down does nothing.
+function scrollJoystick(ax, ay, dt, sideways) {
+  if (hc.scrollRef === null) { hc.scrollRef = ay; hc.scrollRefX = ax; hc.scrollAxis = null; }
+  const off = hc.scrollRef - ay; // > 0: hand is higher than where it started
   const mag = Math.max(Math.abs(off) - SCROLL_DEADZONE, 0);
-  if (mag > 0) {
-    const dy = -Math.sign(off) * SCROLL_MAX_PX * Math.min(mag / 0.15, 1) ** 1.5 * dt;
-    scrollNow(scrollTarget(elementAt(hc.x, hc.y)), dy);
-  }
+  const offx = sideways ? (ax - hc.scrollRefX) * hc.aspect : 0; // > 0: hand to the right
+  const magx = Math.max(Math.abs(offx) - SCROLL_HDEADZONE, 0);
+  if (hc.scrollAxis === null) { if (mag > 0 || magx > 0) hc.scrollAxis = magx > mag ? "h" : "v"; }
+  else if (mag === 0 && magx === 0) hc.scrollAxis = null; // back at neutral: free to pick again
+  const px = (m) => SCROLL_MAX_PX * Math.min(m / 0.15, 1) ** 1.5 * dt;
+  const el = elementAt(hc.x, hc.y);
+  if (hc.scrollAxis === "v") scrollNow(scrollTarget(el), -Math.sign(off) * px(mag));
+  else if (hc.scrollAxis === "h") scrollNow(scrollTarget(el, true), 0, Math.sign(offx) * px(magx));
   hc.prevH = null; hc.gliding = false;
   hc.fx.reset(); hc.fy.reset();
 }
@@ -437,21 +479,40 @@ function scrollJoystick(ay, dt) {
 function move(px, py, now, dt, size, hold) {
   hc.palm = hc.palm === null ? size : 0.9 * hc.palm + 0.1 * size;
   const W = innerWidth, H = innerHeight;
-  const hx = hc.fx.filter(px * W, now), hy = hc.fy.filter(py * H, now);
-  const prev = hc.prevH;
-  hc.prevH = [hx, hy];
+  // A lone jump (the tracker misplacing the hand for one frame) is held back a frame: if the
+  // hand really is there it's taken on the next frame, otherwise it never shows.
+  if (hc.prevH === null || hc.rawH === null) Object.assign(hc, { rawH: [px, py], rawV: 0, spikeWait: false });
+  else {
+    const jump = Math.hypot((px - hc.rawH[0]) * hc.aspect, py - hc.rawH[1]);
+    if (jump > SPIKE && hc.rawV < SPIKE / 2 && !hc.spikeWait) { hc.spikeWait = true; [px, py] = hc.rawH; }
+    else Object.assign(hc, { rawH: [px, py], rawV: jump, spikeWait: false });
+  }
+  let hx = hc.fx.filter(px * W, now), hy = hc.fy.filter(py * H, now);
   hc.gliding = false;
-  if (prev && !hold) {
-    const scale = clamp(REF_PALM / hc.palm, 0.6, 3);
-    const dx = (hx - prev[0]) * scale, dy = (hy - prev[1]) * scale;
-    const v = Math.hypot(dx / W, dy / H) / dt;
-    const t = clamp((v - 0.15) / 1.2, 0, 1);
-    const gain = hc.speed * (BASE_GAIN + (MAX_GAIN - BASE_GAIN) * t * t * (3 - 2 * t));
-    // Edge glide, left/right only (a relaxed, low hand often sits near the bottom edge).
-    const gx = px < EDGE ? -(EDGE - px) / EDGE : px > 1 - EDGE ? (px - (1 - EDGE)) / EDGE : 0;
-    hc.gliding = gx !== 0;
-    hc.x = clamp(hc.x + dx * gain + gx * GLIDE * hc.speed * W * dt, 0, W - 1);
-    hc.y = clamp(hc.y + dy * gain, 0, H - 1);
+  if (hc.prevH === null) {
+    hc.prevH = hc.band = [hx, hy];
+  } else {
+    // Rubber band: the hand must pull this anchor further than the tracking noise before the
+    // cursor moves, so a hand held still leaves the cursor still.
+    const ex = hx - hc.band[0], ey = hy - hc.band[1], e = Math.hypot(ex, ey), r = DEADBAND * W;
+    if (e > r) hc.band = [hx - ex * r / e, hy - ey * r / e];
+    [hx, hy] = hc.band;
+    const prev = hc.prevH;
+    hc.prevH = [hx, hy];
+    if (!hold) {
+      const scale = clamp(REF_PALM / hc.palm, 0.6, 3);
+      const dx = (hx - prev[0]) * scale, dy = (hy - prev[1]) * scale;
+      const v = Math.hypot(dx / W, dy / H) / dt;
+      const t = clamp((v - 0.15) / 1.2, 0, 1);
+      // dragging: slow moves are finer (selecting text); flicks aren't
+      const base = hc.leftDown && hc.style === "pinch" ? BASE_GAIN * DRAG_PRECISION : BASE_GAIN;
+      const gain = hc.speed * (base + (MAX_GAIN - base) * t * t * (3 - 2 * t));
+      // Edge glide, left/right only (a relaxed, low hand often sits near the bottom edge).
+      const gx = px < EDGE ? -(EDGE - px) / EDGE : px > 1 - EDGE ? (px - (1 - EDGE)) / EDGE : 0;
+      hc.gliding = gx !== 0;
+      hc.x = clamp(hc.x + dx * gain + gx * GLIDE * hc.speed * W * dt, 0, W - 1);
+      hc.y = clamp(hc.y + dy * gain, 0, H - 1);
+    }
   }
   if (hc.dragging) dragMove(hc.x, hc.y);
   setHover(elementAt(hc.x, hc.y));
@@ -463,7 +524,7 @@ const LEGENDS = {
     ["move", "Open hand", "move (flick to go far)"],
     ["click", "Thumb + index", "click / hold to drag"],
     ["right click", "Thumb + middle", "right click"],
-    ["scroll", "Peace sign", "hold above/below start to scroll"],
+    ["scroll", "Peace sign", "tilt and hold to scroll"],
     ["clutch", "Fist", "freeze cursor, move hand back"],
     ["glide", "Hand at side edge", "cursor keeps gliding"],
   ],
@@ -545,9 +606,16 @@ let landmarker = null, useCPU = false, running = false, stream = null, rafId = 0
 let lastVideoTime = -1, lastTs = 0;
 let wantLabel = store.get("gm-hand") === "Right" ? "Right" : "Left";
 
-const CONNECTIONS = HandLandmarker.HAND_CONNECTIONS;
+let CONNECTIONS = [];
+// MediaPipe (about 160 KB of script, then 15 MB of wasm and an 8 MB model) only loads when
+// the demo starts. Hovering or focusing Start camera fetches the script early.
+let vision = null;
+const loadVision = () => (vision ||= import("./vendor/vision_bundle.mjs").catch((e) => { vision = null; throw e; }));
+for (const ev of ["pointerenter", "focus"]) startBtn.addEventListener(ev, () => loadVision().catch(() => {}), { once: true });
 
 async function loadModel() {
+  const { FilesetResolver, HandLandmarker } = await loadVision();
+  CONNECTIONS = HandLandmarker.HAND_CONNECTIONS;
   const fileset = await FilesetResolver.forVisionTasks(new URL("./vendor/wasm", import.meta.url).href);
   const opts = (delegate) => ({
     baseOptions: { modelAssetPath: new URL("./models/hand_landmarker.task", import.meta.url).href, delegate },
@@ -603,6 +671,8 @@ async function start() {
     }
     placeholder.style.display = "none";
     placeholder.classList.remove("over");
+    releaseAll();
+    Object.assign(hc, { state: "no hand", lastSeen: null, lastT: null });
     cursorEl.style.display = "block";
     running = true;
     lastVideoTime = -1;
@@ -723,10 +793,11 @@ for (const b of document.querySelectorAll(".seg button")) {
     ({ hand: setPointer, style: setStyle, side: setSide })[b.parentElement.dataset.opt](v);
   });
 }
-// Links elsewhere on the page that switch the demo's style, e.g. "Try Trigger style".
+// Links elsewhere on the page that switch the demo's style, e.g. "Try the finger gun".
 for (const a of document.querySelectorAll("[data-try-style]")) a.addEventListener("click", () => setStyle(a.dataset.tryStyle));
 showOptions();
-document.addEventListener("visibilitychange", () => { if (document.hidden && running) releaseAll(); });
+// A hidden tab gets no frames: let go of any held button instead of leaving it stuck.
+document.addEventListener("visibilitychange", () => { if (document.hidden) releaseAll(); });
 
 // Test hook: open the page with #debug to drive the gesture logic from the console.
 if (location.hash === "#debug") {
