@@ -408,6 +408,9 @@ class GestureMouse:
     BASE_GAIN = 1.6     # cursor pixels per "screen pixel" of hand motion when moving slowly
     MAX_GAIN = 6.0      # ...and when flicking fast
     REF_PALM = 0.18     # typical palm length (wrist to middle knuckle) as a fraction of the frame
+    REACH_TIGHT = 0.75  # a tight pinch: index tip down to this x its knuckle's distance from the wrist
+    RING_OPEN = 0.85    # right pinch: ring tip at least this x its middle joint's distance from the wrist
+    MID_REACH = 0.8     # ...and the middle tip at least this x its knuckle's distance from the wrist
     PRE_PINCH = 0.5     # finger mode: hold the cursor once the thumb comes this close (pinch units)
     GAME_GAIN = 2.5     # game mode: fixed gain (no acceleration), so aim is predictable
     TRIG_ON = 0.33      # trigger style: thumb this close to the index base = button down
@@ -589,7 +592,11 @@ class GestureMouse:
             curled = curled and clearly(FINGERS, False)
         # In a fist the thumb often rests near the curled index tip; it only counts as a
         # pinch if the index tip reaches out past its knuckle towards the thumb.
-        reaching = d(lm[INDEX_TIP], lm[WRIST]) > d(lm[INDEX_MCP], lm[WRIST])
+        # Real hands (MediaPipe on photos) pinch tighter than that: with the index curled right
+        # down onto the thumb its tip can end up nearer the wrist than its knuckle. That's fine
+        # while the middle finger is clearly straight - a hand curling into a fist bends it too.
+        reach = d(lm[INDEX_TIP], lm[WRIST]) / (d(lm[INDEX_MCP], lm[WRIST]) or 1e-6)
+        reaching = reach > 1 or (reach > self.REACH_TIGHT and clearly(FINGERS[1:2], True))
         if self.left_down:
             # mid-drag: only a clearly opened pinch may turn into a fist
             is_fist = curled and pinch_l > self.PINCH_OFF
@@ -657,8 +664,14 @@ class GestureMouse:
         # a left pinch (which passes the middle finger) doesn't right-click by accident.
         if not self.left_down:
             if not self.right_pinched:
+                # Not when the thumb merely rests on a curled-up middle finger (pointing, the
+                # rock sign): there the ring finger is curled too. In a real thumb + middle pinch
+                # the ring finger stays (mostly) open, and the middle finger may be bent right
+                # down to the thumb (its tip a bit nearer the wrist than its knuckle) but isn't
+                # folded into the palm.
                 if (pinch_r < self.PINCH_ON and pinch_r < 0.8 * pinch_l
-                        and d(lm[MIDDLE_TIP], lm[WRIST]) > d(lm[MIDDLE_MCP], lm[WRIST])):
+                        and d(lm[RING_TIP], lm[WRIST]) > self.RING_OPEN * d(lm[RING_PIP], lm[WRIST])
+                        and d(lm[MIDDLE_TIP], lm[WRIST]) > self.MID_REACH * d(lm[MIDDLE_MCP], lm[WRIST])):
                     self.right_count += 1
                     if self.right_count >= self.CONFIRM:
                         self.mouse.click(Button.right)
@@ -774,7 +787,9 @@ class GestureMouse:
         # left button: thumb pressed against the side of the straight index finger, two frames
         # in a row (curling into a fist folds the thumb over the index too: that's no shot)
         if not self.left_down:
-            want = thumb < self.TRIG_ON and clearly(FINGERS[:1], True)
+            # ...and not with an open hand whose thumb is folded across the palm (it lies by
+            # the index knuckle too): a finger gun has the ring and pinky curled.
+            want = thumb < self.TRIG_ON and clearly(FINGERS[:1], True) and not (ring and pinky)
         else:
             want = thumb > self.TRIG_OFF
         self.left_count = self.left_count + 1 if want else 0
