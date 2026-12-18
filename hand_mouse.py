@@ -910,7 +910,7 @@ class GestureMouse:
                 try:
                     send_relative(ix, iy)
                 except Exception:  # noqa: BLE001 - e.g. no raw input on this system
-                    self.game = False
+                    self.set_game(False)  # back to normal movement + smoothing; the window unticks it
             return
         self._sync_cursor()
         self.cx = min(max(self.cx + dx * gain + gx * glide, self.bx), self.bx + self.bw - 1)
@@ -1976,7 +1976,7 @@ class ControlPanel:
         self.badge = None  # StatusBadge, when turned on
         self._status_drawn = self._guide_lit = None
         cfg = load_settings()
-        state.indicator = bool(cfg.get("indicator", False))
+        state.indicator = cfg.get("indicator") is True  # a hand-edited "false" must not count
         # first launch: offer the tour + calibration as soon as the window is on screen
         self.cal_pending = not cfg.get("setup_done") and not cfg.get("calibration")
 
@@ -2266,6 +2266,7 @@ class ControlPanel:
             self.update_tray()
         s.configure(command=changed)
         s.bind("<ButtonRelease-1>", saved)
+        s.bind("<KeyRelease>", saved)  # arrow keys change the slider too
         changed()
         setattr(self, f"_{attr}_label", changed)
 
@@ -2693,6 +2694,10 @@ class ControlPanel:
     def _poll(self):
         """One poll step. Returns False once the app is quitting."""
         import queue
+        if self.game_var.get() and not self.gm.game:  # game input failed on this system
+            self.game_var.set(False)
+            save_settings(game=False)
+            self.update_tray()
         try:
             while True:
                 msg = self.queue.get_nowait()
